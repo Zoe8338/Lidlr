@@ -23,9 +23,12 @@ RUN pip install --no-cache-dir \
 COPY docker/argos-server.py /app/argos-server.py
 
 # Models live in $HOME/.local/share/argos-translate — point HOME at the volume.
+# Single uvicorn worker: torch/numpy (pulled in via argostranslate/stanza)
+# cannot be loaded more than once per process, so uvicorn's multi-worker
+# spawn crashes at import. CPU parallelism comes from CTranslate2's internal
+# threads instead, which use all cores inside this one process.
 ENV HOME=/data \
-    ARGOS_LANGS="en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da" \
-    UVICORN_WORKERS=2
+    ARGOS_LANGS="en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da"
 VOLUME ["/data"]
 EXPOSE 5000
 

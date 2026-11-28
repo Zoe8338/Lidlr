@@ -4,6 +4,7 @@
 #   POST /translate  {q: str | [str], source: "auto"|lang, target: lang, format: "text"}
 #     -> {"translatedText": str | [str]}
 # Language packages for every requested pair auto-download on first use.
+import fcntl
 import os
 import threading
 
@@ -12,7 +13,10 @@ from pydantic import BaseModel
 from argostranslate import translate, package
 
 LANGS = [l.strip().lower() for l in os.getenv("ARGOS_LANGS", "en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da").split(",") if l.strip()]
-DL_LOCK = threading.Lock()
+DL_LOCK = threading.Lock()  # between threads of this worker process
+# uvicorn runs several worker processes; keep them from downloading the same
+# package concurrently via a file lock next to the model storage
+INSTALL_LOCK_PATH = os.path.join(os.path.expanduser("~"), ".argos-install.lock")
 _installed: set[str] = set()
 
 app = FastAPI()
@@ -20,6 +24,30 @@ app = FastAPI()
 
 def pair_key(a: str, b: str) -> str:
     return f"{a}>{b}"
+
+
+def _download(src: str, tgt: str) -> bool:
+    """Download+install src->tgt under a cross-process file lock.
+    Returns False when the pair does not exist upstream."""
+    with open(INSTALL_LOCK_PATH, "w") as lockfile:
+        fcntl.flock(lockfile, fcntl.LOCK_EX)
+        # re-check inside the lock: another worker process may have just
+        # finished installing this pair
+        if any(
+            p.from_code == src and p.to_code == tgt
+            for p in package.get_installed_packages()
+        ):
+            return True
+        available = {
+            (p.from_code, p.to_code)
+            for p in package.get_available_packages()
+        }
+        if (src, tgt) not in available:
+            return False
+        print(f"[argos] downloading language package {src}->{tgt}", flush=True)
+        pkg = next(p for p in package.get_available_packages() if p.from_code == src and p.to_code == tgt)
+        pkg.install()
+        return True
 
 
 def ensure_pair(src: str, tgt: str) -> bool:
@@ -36,16 +64,8 @@ def ensure_pair(src: str, tgt: str) -> bool:
             for p in package.get_installed_packages()
             if p.from_code == src and p.to_code == tgt
         ]
-        if not have:
-            available = {
-                (p.from_code, p.to_code)
-                for p in package.get_available_packages()
-            }
-            if (src, tgt) not in available:
-                return False
-            print(f"[argos] downloading language package {src}->{tgt}", flush=True)
-            pkg = next(p for p in package.get_available_packages() if p.from_code == src and p.to_code == tgt)
-            pkg.install()
+        if not have and not _download(src, tgt):
+            return False
         _installed.add(key)
         print(f"[argos] ready: {src}->{tgt}", flush=True)
         return True

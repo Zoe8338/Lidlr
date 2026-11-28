@@ -76,7 +76,6 @@ services:
       # languages en<->X pre-installed at boot; others download on demand.
       # Trim to fewer languages to cut RAM/disk (e.g. add hr,sl,el,lt,lv,et).
       ARGOS_LANGS: "${ARGOS_LANGS:-en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da}"
-      UVICORN_WORKERS: "${ARGOS_WORKERS:-2}"
     volumes:
       - lt-models:/data
 
