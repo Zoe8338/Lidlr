@@ -2,7 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { prisma } from "@/lib/db";
 import { COUNTRIES } from "@/lib/lidl/catalog";
-import { fmtDate } from "@/lib/format";
+import { countryFlag, fmtDate } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 
@@ -114,7 +114,7 @@ export default async function CountryArchivePage({
         <Link href="/archive">← All countries</Link>
       </p>
       <h1 style={{ margin: "0 0 6px" }}>
-        {country.name} <span style={{ color: "var(--muted)", fontSize: 16 }}>· weekly leaflet archive</span>
+        {countryFlag(country.code)} {country.name} <span style={{ color: "var(--muted)", fontSize: 16 }}>· weekly leaflet archive</span>
       </h1>
       <p className="notice" style={{ marginTop: 10 }}>
         {rows.length} leaflet{rows.length === 1 ? "" : "s"} archived. Pick a month to see that month&apos;s weekly

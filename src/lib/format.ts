@@ -13,3 +13,10 @@ export function fmtDateTime(d: Date | string | number | null | undefined): strin
   const date = d instanceof Date ? d : new Date(d);
   return isNaN(date.getTime()) ? "" : timeFmt.format(date);
 }
+
+// Regional-indicator emoji flag from a 2-letter ISO country code ("PT" -> \ud83c\uddf5\ud83c\uddf1).
+export function countryFlag(code: string | null | undefined): string {
+  const cc = (code ?? "").toUpperCase().trim();
+  if (!/^[A-Z]{2}$/.test(cc)) return "";
+  return cc.replace(/./g, (ch) => String.fromCodePoint(127397 + ch.charCodeAt(0)));
+}

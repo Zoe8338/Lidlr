@@ -1,25 +1,22 @@
-// Translation chain: the Mistral AI API first when MISTRAL_API_KEY is set
-// (best quality, cheap, EU-hosted), then the bundled LibreTranslate sidecar —
-// self-hosted, no rate limits — finishes whatever Mistral refuses or that
-// times out on. With no Mistral key everything runs on the sidecar. Failures
-// degrade silently: originals are kept and retried by later passes, and the
-// 24 h reconcile double-check re-verifies stored values.
+// Translation via the bundled, fully self-hosted Argos Translate sidecar
+// (docker/argos.Dockerfile): no external requests, no rate limits, no API
+// keys. Argos runs OpenNMT neural models locally; language packages for the
+// configured languages auto-install in the sidecar.
+//
+// Failures degrade silently: originals are kept and retried by later passes,
+// and the 24 h reconcile double-check re-verifies stored values.
 
 const TARGET = process.env.TRANSLATE_TARGET || "en";
 const CACHE = new Map<string, string | null>();
-// small batches: LibreTranslate needs to finish a request well inside the
-// client timeout, or aborted retries pile up on its workers and everything
-// starts timing out (the sidecar is CPU-bound — 40-line batches exceeded 60 s)
+// batch size per request: the sidecar translates items sequentially; 10 short
+// titles finish well inside the client timeout on a modest CPU
 const BATCH = 10;
 let lastWarn = 0;
 
-const LIBRE_URL = process.env.LIBRETRANSLATE_URL?.trim().replace(/\/$/, "");
-const LIBRE_KEY = process.env.LIBRETRANSLATE_API_KEY?.trim() || undefined;
-const MISTRAL_KEY = process.env.MISTRAL_API_KEY?.trim() || undefined;
-const MISTRAL_MODEL = process.env.MISTRAL_MODEL?.trim() || "mistral-small-latest";
+const ARGOS_URL = process.env.ARGOS_URL?.trim().replace(/\/$/, "");
 
 export function translationEnabled() {
-  return process.env.AUTO_TRANSLATE === "1" && Boolean(LIBRE_URL || MISTRAL_KEY);
+  return process.env.AUTO_TRANSLATE === "1" && Boolean(ARGOS_URL);
 }
 
 function warnOnce(msg: string) {
@@ -30,152 +27,62 @@ function warnOnce(msg: string) {
   }
 }
 
-// LibreTranslate /translate: { q: string | string[], source: "auto", target, format: "text" }
-// -> { translatedText: string | string[] }
-function parseLibre(j: unknown, perLine: number | null): string[] | string | null {
-  const t = (j as { translatedText?: unknown } | null)?.translatedText;
-  if (perLine != null) {
-    if (Array.isArray(t) && t.length === perLine && t.every((x) => typeof x === "string")) {
-      return (t as string[]).map((s) => s.trim());
-    }
-    if (typeof t === "string") {
-      const parts = t.split("\n").map((s) => s.trim()).filter(Boolean);
-      return parts.length === perLine ? parts : null;
-    }
-    return null;
-  }
-  if (typeof t === "string") return t;
-  if (Array.isArray(t) && t.every((x) => typeof x === "string")) {
-    return (t as string[]).join(" ").replace(/\s+/g, " ").trim();
-  }
-  return null;
-}
-
-const targetName = (() => {
-  try {
-    return new Intl.DisplayNames(["en"], { type: "language" }).of(TARGET) ?? TARGET;
-  } catch {
-    return TARGET;
-  }
-})();
-
-// Mistral chat completions: system prompt demands JSON {"translations": [...]
-// with exactly one entry per input line (response_format json_object enforces
-// valid JSON), or plain text for single texts.
-async function mistralOnce(q: string, perLine: number | null): Promise<string[] | string> {
-  const lines = perLine != null ? q.split("\n") : null;
-  const system =
-    `You translate retail product data to ${targetName}. Keep model codes, article ` +
-    `numbers, sizes, units and trademarks unchanged. Do not add commentary.` +
-    (lines
-      ? ` Input has exactly ${lines.length} lines (separated by newlines). Reply ONLY with ` +
-        `JSON: {"translations": [ ... ]} containing exactly ${lines.length} translated ` +
-        `strings, same order, one per input line.`
-      : "");
-  const r = await fetch("https://api.mistral.ai/v1/chat/completions", {
+async function argosOnce(q: string[] | string): Promise<string[] | string> {
+  const r = await fetch(`${ARGOS_URL}/translate`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${MISTRAL_KEY}` },
-    body: JSON.stringify({
-      model: MISTRAL_MODEL,
-      temperature: 0,
-      messages: [
-        { role: "system", content: system },
-        { role: "user", content: q },
-      ],
-      ...(lines ? { response_format: { type: "json_object" } } : {}),
-    }),
-    signal: AbortSignal.timeout(60000),
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ q, source: "auto", target: TARGET, format: "text" }),
+    signal: AbortSignal.timeout(120000),
   });
   if (r.status === 429 || r.status >= 500) throw Object.assign(new Error(`http:${r.status}`), { rate: true });
   if (!r.ok) throw Object.assign(new Error(`http:${r.status}`), { rate: false });
-  const j = (await r.json()) as { choices?: { message?: { content?: unknown } }[] };
-  const text = typeof j?.choices?.[0]?.message?.content === "string" ? j.choices[0].message.content! : "";
-  if (lines) {
-    const obj = text.match(/\{[\s\S]*\}/);
-    if (!obj) throw Object.assign(new Error("shape"), { rate: false });
-    try {
-      const arr = (JSON.parse(obj[0]) as { translations?: unknown }).translations;
-      if (Array.isArray(arr) && arr.length === lines.length && arr.every((x) => typeof x === "string")) {
-        return (arr as string[]).map((s) => s.trim());
-      }
-    } catch {
-      /* fall through */
+  const j = (await r.json()) as { translatedText?: unknown };
+  const t = j?.translatedText;
+  const isList = Array.isArray(q);
+  if (isList) {
+    if (Array.isArray(t) && t.length === q.length && t.every((x) => typeof x === "string")) {
+      return (t as string[]).map((s) => s.trim());
     }
     throw Object.assign(new Error("shape"), { rate: false });
   }
-  const out = text.trim();
-  if (!out) throw Object.assign(new Error("shape"), { rate: false });
-  return out;
-}
-
-async function translateOnce(
-  q: string,
-  perLine: number | null,
-  provider: "mistral" | "libre",
-): Promise<string[] | string | null> {
-  if (provider === "mistral") return mistralOnce(q, perLine);
-  const r = await fetch(`${LIBRE_URL}/translate`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      q: perLine != null ? q.split("\n") : q,
-      source: "auto",
-      target: TARGET,
-      format: "text",
-      ...(LIBRE_KEY ? { api_key: LIBRE_KEY } : {}),
-    }),
-    signal: AbortSignal.timeout(60000),
-  });
-  if (r.status === 429 || r.status >= 500) throw Object.assign(new Error(`http:${r.status}`), { rate: true });
-  if (!r.ok) throw Object.assign(new Error(`http:${r.status}`), { rate: false });
-  const j = (await r.json()) as unknown;
-  const out = parseLibre(j, perLine);
-  if (out) return out;
+  if (typeof t === "string" && t.trim()) return t.trim();
   throw Object.assign(new Error("shape"), { rate: false });
 }
 
 const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
-let pace = 800;
+let pace = 400;
 const WAITS = [5000, 15000, 60000, 300000];
 
-// circuit breaker: if every provider is down/overloaded, stop hammering them
-// for a while and keep storing originals (retried by later passes)
+// circuit breaker: if the sidecar is down/starting up (model downloads take a
+// while on first boot), stop hammering it for a while; originals are kept and
+// retried by later passes
 let consecutiveFails = 0;
 let suspendedUntil = 0;
 const BREAKER_TRIP = 10;
 const BREAKER_COOLDOWN_MS = 10 * 60 * 1000;
-// when the local sidecar rescues a failed Mistral request, keep riding it for
-// a while instead of burning a failed Mistral call on every batch
-let mistralBlockedUntil = 0;
-const MISTRAL_COOLDOWN_MS = 10 * 60 * 1000;
 
 async function withRetries(
-  q: string,
-  perLine: number | null,
+  q: string[] | string,
   keepOriginal: string,
 ): Promise<string[] | string | null> {
-  if (Date.now() < suspendedUntil) return null;
-  const providers: ("mistral" | "libre")[] = [];
-  if (MISTRAL_KEY && Date.now() >= mistralBlockedUntil) providers.push("mistral");
-  if (LIBRE_URL) providers.push("libre");
-  if (MISTRAL_KEY && !providers.length) providers.push("mistral");
-  if (!providers.length) {
-    warnOnce(`no translation provider — set LIBRETRANSLATE_URL (docker-compose bundles the sidecar) or MISTRAL_API_KEY. ${keepOriginal}`);
+  if (!ARGOS_URL) {
+    warnOnce(
+      `no translation sidecar — set ARGOS_URL (docker-compose bundles and starts one automatically). ${keepOriginal}`,
+    );
     return null;
   }
+  if (Date.now() < suspendedUntil) return null;
   let shapeFails = 0;
-  let pi = 0;
   for (let attempt = 0; attempt < WAITS.length; attempt++) {
-    const provider = providers[Math.min(pi, providers.length - 1)];
     try {
-      const out = await translateOnce(q, perLine, provider);
-      pace = Math.max(800, Math.floor(pace / 2));
+      const out = await argosOnce(q);
+      pace = Math.max(400, Math.floor(pace / 2));
       consecutiveFails = 0;
       return out;
     } catch (e: unknown) {
-      // timeouts count as rate-limited: a busy provider is worth waiting for,
-      // the request itself is cheap to repeat
+      // timeouts count as rate-limited: a busy sidecar (CPU-bound, possibly
+      // still downloading models) is worth waiting for
       const rate =
         (e as { rate?: boolean })?.rate === true ||
         (e instanceof Error && /abort|timeout|terminated/i.test(e.message));
@@ -196,29 +103,27 @@ async function withRetries(
         continue;
       }
       consecutiveFails++;
-      if (pi < providers.length - 1) {
-        // offload: next provider (Mistral -> bundled LibreTranslate) finishes it
-        pi++;
-        if (provider === "mistral" && Date.now() >= mistralBlockedUntil) {
-          mistralBlockedUntil = Date.now() + MISTRAL_COOLDOWN_MS;
-          console.warn(`[translate] Mistral rate-limited — offloading to LibreTranslate for 10 min.`);
-        }
-      } else if (consecutiveFails >= BREAKER_TRIP) {
+      if (consecutiveFails >= BREAKER_TRIP) {
         suspendedUntil = Date.now() + BREAKER_COOLDOWN_MS;
-        warnOnce(`all translation providers failing — suspending translation for 10 min; originals are kept and retried later.`);
+        warnOnce(
+          `translation sidecar unavailable — suspending for 10 min; originals are kept and retried later.`,
+        );
         return null;
       }
       const wait = WAITS[Math.min(attempt, WAITS.length - 1)];
-      console.warn(`[translate] rate-limited — retrying in ${Math.round(wait / 1000)}s.`);
+      console.warn(`[translate] sidecar busy (attempt ${attempt + 1}) — retrying in ${Math.round(wait / 1000)}s.`);
       await sleep(wait);
     }
   }
-  warnOnce(`still rate-limited after backoff — ${keepOriginal}`);
+  warnOnce(`sidecar still unavailable after backoff — ${keepOriginal}`);
   return null;
 }
 
 export async function batchRequestLines(lines: string[]): Promise<string[] | null> {
-  return (await withRetries(lines.join("\n"), lines.length, "keeping original titles; they will be retried on the next run.")) as string[] | null;
+  return (await withRetries(
+    lines.map((t) => t.slice(0, 300)),
+    "keeping original titles; they will be retried on the next run.",
+  )) as string[] | null;
 }
 
 export async function translateTitles(titles: string[]): Promise<Map<string, string | null>> {
@@ -237,7 +142,7 @@ export async function translateTitles(titles: string[]): Promise<Map<string, str
 
   for (let i = 0; i < pending.length; i += BATCH) {
     const chunk = pending.slice(i, i + BATCH);
-    const out = await batchRequestLines(chunk.map((t) => t.slice(0, 300)));
+    const out = await batchRequestLines(chunk);
     if (out) {
       chunk.forEach((t, k) => {
         const v = out[k]?.trim() || null;
@@ -265,6 +170,6 @@ export async function translateText(text: string): Promise<string | null> {
   if (!translationEnabled()) return null;
   const t = text.trim();
   if (!t) return null;
-  const out = await withRetries(t.slice(0, 2000), null, "keeping the original text.");
+  const out = await withRetries(t.slice(0, 4000), "keeping the original text.");
   return typeof out === "string" && out ? out : null;
 }

@@ -8,7 +8,7 @@ import { currentUser } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 import { currentAdmin } from "@/lib/admin";
 import { COUNTRIES } from "@/lib/lidl/catalog";
-import { fmtDate } from "@/lib/format";
+import { countryFlag, fmtDate } from "@/lib/format";
 import {
   adminCreateLeaflet,
   adminDeleteLeaflet,
@@ -123,7 +123,7 @@ async function Overview() {
           const s = stateByCode.get(c.code);
           return (
             <div key={c.code} className="card" style={{ padding: 14 }}>
-              <div className="title">{c.name} <span className="badge">{c.code}</span></div>
+              <div className="title">{countryFlag(c.code)} {c.name} <span className="badge">{c.code}</span></div>
               <div className="meta">
                 last crawl: {s?.lastCrawledAt ? fmtDate(s.lastCrawledAt) : "never"}
                 <br />
@@ -141,7 +141,7 @@ function Jobs() {
   const countrySelect = (
     <select name="cc" defaultValue="PT" className="input">
       {COUNTRIES_CODES.map((c) => (
-        <option key={c} value={c}>{c}</option>
+        <option key={c} value={c}>{countryFlag(c)} {c}</option>
       ))}
     </select>
   );
@@ -176,7 +176,12 @@ function Jobs() {
       </form>
       <form action={adminRunJob} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
         <input type="hidden" name="job" value="titles" />
-        <strong>Translate missing titles</strong>
+        <strong>Translate everything</strong>
+        <span className="meta">
+          Fills every missing English text: product titles, descriptions, spec
+          tables, price-table stock + promo texts, and leaflet-offer titles.
+          Idempotent — only untranslated rows are touched.
+        </span>
         {limitInput("limit (default 500)")}
         <button className="button" type="submit">Run translation pass</button>
       </form>
@@ -251,7 +256,7 @@ function LeafletFields({ l, countryCode }: { l?: LeafletRow; countryCode: string
     <div style={fieldGrid}>
       <label className="meta">country
         <select className="input" name="countryCode" defaultValue={l?.countryCode ?? countryCode} style={{ width: "100%" }}>
-          {COUNTRIES.filter((c) => c.enabled).map((c) => <option key={c.code} value={c.code}>{c.code} — {c.name}</option>)}
+          {COUNTRIES.filter((c) => c.enabled).map((c) => <option key={c.code} value={c.code}>{countryFlag(c.code)} {c.code} — {c.name}</option>)}
         </select>
       </label>
       <label className="meta">name * (shown in lists)
@@ -321,7 +326,7 @@ async function Leaflets({ cc }: { cc: string | null }) {
                 style={n === 0 ? { opacity: 0.55 } : undefined}
               >
                 <div className="title">
-                  {c.name} <span className="badge">{c.code}</span>
+                  {countryFlag(c.code)} {c.name} <span className="badge">{c.code}</span>
                 </div>
                 <div className="meta">{n} leaflet{n === 1 ? "" : "s"}{n === 0 ? " — nothing archived yet" : ""}</div>
               </Link>
@@ -398,6 +403,9 @@ async function Leaflets({ cc }: { cc: string | null }) {
           <label className="meta">…and/or upload a PDF now
             <input className="input" type="file" name="pdf" accept="application/pdf" />
           </label>
+          <label className="meta">or paste a PDF link (server downloads it)
+            <input className="input" type="url" name="url" placeholder="https://…/flyer.pdf" style={{ width: 320 }} />
+          </label>
           <button className="button" type="submit">Create leaflet</button>
         </div>
       </form>
@@ -432,8 +440,9 @@ async function Leaflets({ cc }: { cc: string | null }) {
                       </div>
                     </form>
                     <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
-                      {/* One control, one button: pick a file OR choose a PDF
-                          from the server list — whichever you filled in wins. */}
+                      {/* One control, one button: upload a file, choose a PDF
+                          from the server list, or paste a link — whichever you
+                          filled in wins (file > server list > link). */}
                       <form action={adminSetLeafletPdf} style={{ display: "grid", gap: 8 }}>
                         <input type="hidden" name="id" value={l.id} />
                         <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "end" }}>
@@ -441,9 +450,12 @@ async function Leaflets({ cc }: { cc: string | null }) {
                             <input className="input" type="file" name="pdf" accept="application/pdf" />
                           </label>
                           {serverPdfs.length ? serverPdfSelect() : null}
+                          <label className="meta">or paste a PDF link (server downloads it)
+                            <input className="input" type="url" name="url" placeholder="https://…/flyer.pdf" style={{ width: 320 }} />
+                          </label>
                         </div>
                         <div>
-                          <button className="button ghost" type="submit">Save PDF (upload file or use server selection)</button>
+                          <button className="button ghost" type="submit">Save PDF (upload / server selection / link)</button>
                         </div>
                       </form>
                     </div>

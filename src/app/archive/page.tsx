@@ -2,7 +2,7 @@ import Link from "next/link";
 import { prisma } from "@/lib/db";
 import { COUNTRIES } from "@/lib/lidl/catalog";
 import { fetchLeafletsAction } from "@/app/actions";
-import { fmtDate } from "@/lib/format";
+import { countryFlag, fmtDate } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 
@@ -49,7 +49,7 @@ export default async function ArchivePage() {
           return (
             <Link key={c.code} href={`/archive/${c.code}`} className="card country-card">
               <div className="title">
-                {c.name} <span className="badge">{c.code}</span>
+                {countryFlag(c.code)} {c.name} <span className="badge">{c.code}</span>
               </div>
               <div className="meta">
                 {g._count._all} leaflet{g._count._all === 1 ? "" : "s"}

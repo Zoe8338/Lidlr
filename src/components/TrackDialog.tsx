@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { requestLogin, saveTracking, toggleTrack } from "@/app/actions";
+import { countryFlag } from "@/lib/format";
 
 export type ExistingTracking = {
   countryCode: string | null;
@@ -116,7 +117,7 @@ export function TrackDialog({
                     <option value="">Any country</option>
                     {countries.map((c) => (
                       <option key={c.code} value={c.code}>
-                        {c.name}
+                        {countryFlag(c.code)} {c.name}
                       </option>
                     ))}
                   </select>
@@ -185,7 +186,7 @@ export function TrackDialog({
                       <option value="">Any country</option>
                       {countries.map((c) => (
                         <option key={c.code} value={c.code}>
-                          {c.name}
+                          {countryFlag(c.code)} {c.name}
                         </option>
                       ))}
                     </select>

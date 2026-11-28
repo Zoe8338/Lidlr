@@ -7,7 +7,7 @@ import { FilterButton, SortButton, ParamSelect, ViewToggle, BrandSubLine } from 
 import { PageNumbers } from "@/components/Pager";
 import { buildWhereForSearch, parsePriceOp, one, many } from "@/lib/search";
 import { convert, fmtEur, fmtLocal, getFxRates } from "@/lib/fx";
-import { fmtDate } from "@/lib/format";
+import { countryFlag, fmtDate } from "@/lib/format";
 import { productImageSrcs } from "@/lib/images";
 
 export const dynamic = "force-dynamic";
@@ -192,7 +192,7 @@ export default async function Products({ searchParams }: { searchParams: Promise
                 <option value="">Any</option>
                 {COUNTRIES.filter((c) => c.enabled).map((c) => (
                   <option key={c.code} value={c.code}>
-                    {c.name} ({c.code})
+                    {countryFlag(c.code)} {c.name} ({c.code})
                   </option>
                 ))}
               </select>

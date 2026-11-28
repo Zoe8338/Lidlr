@@ -7,7 +7,7 @@ services:
     container_name: lidlr
     restart: unless-stopped
     depends_on:
-      - libretranslate
+      - argos
     ports:
       - "3000:3000"
     volumes:
@@ -18,16 +18,12 @@ services:
       # Set to "1" to disable the scheduler and drive crawls yourself.
       SCHEDULER_DISABLED: ""
       # Auto-translate titles + descriptions (default target English).
-      # Chain: Mistral AI first when MISTRAL_API_KEY is set (best quality),
-      # then the bundled LibreTranslate sidecar — local, no rate limits —
-      # finishes whatever Mistral refuses. Set both empty to disable
-      # translation entirely.
+      # One engine only: the bundled Argos Translate sidecar below — fully
+      # local, no API keys, no rate limits. Set AUTO_TRANSLATE empty to
+      # disable translation entirely.
       AUTO_TRANSLATE: "${AUTO_TRANSLATE:-1}"
       TRANSLATE_TARGET: "${TRANSLATE_TARGET:-en}"
-      LIBRETRANSLATE_URL: "${LIBRETRANSLATE_URL-http://libretranslate:5000}"
-      LIBRETRANSLATE_API_KEY: "${LIBRETRANSLATE_API_KEY:-}"
-      MISTRAL_API_KEY: "${MISTRAL_API_KEY:-}"
-      MISTRAL_MODEL: "${MISTRAL_MODEL:-mistral-small-latest}"
+      ARGOS_URL: "${ARGOS_URL-http://argos:5000}"
       # 24 h double-check pass: re-translates a rotating batch through the
       # provider chain and fixes stored values that don't match.
       RECONCILE_LIMIT: "${RECONCILE_LIMIT:-}"
@@ -61,29 +57,28 @@ services:
       ADMIN_EMAILS: "${ADMIN_EMAILS:-}"
 
 
-  # The only translation engine — all on your own box, no external requests,
-  # no rate limits. First start downloads the language models (~5 min,
-  # ~2 GB disk); they persist in the lt-models volume. RAM can be trimmed by
-  # listing fewer languages in LIBRETRANSLATE_LANGS.
-  libretranslate:
-    image: libretranslate/libretranslate:latest
+  # The only translation engine — Argos Translate self-hosted, all on your
+  # own box, no external requests, no API keys. First start downloads the
+  # language models (~5 min, ~2 GB disk); they persist in the lt-models
+  # volume (previously used by LibreTranslate — the on-disk layout is the
+  # same, so already-downloaded models are reused as-is).
+  argos:
+    build:
+      context: .
+      dockerfile: docker/argos.Dockerfile
     container_name: lidlr-translate
     restart: unless-stopped
-    # the image's non-root user can't chown a freshly created named volume
-    # (PermissionError on .../argos-translate/packages) — run as root; the
-    # service has no published ports, so it stays internal to the compose net
+    # HOME=/data (the volume) so downloaded Argos packages persist; the
+    # container's non-root filesystem wouldn't. Run as root: a freshly
+    # created named volume can't be chowned by a non-root user.
     user: "0:0"
     environment:
-      LT_DISABLE_WEB_UI: "true"
-      LT_UPDATE_MODELS: "false"
-      # gunicorn workers — defaults to 4; raise (e.g. LIBRETRANSLATE_WORKERS=8)
-      # only if the host has more idle cores for it to use
-      WEB_WORKERS: "${LIBRETRANSLATE_WORKERS:-4}"
-      # limit loaded models (RAM); extend via LIBRETRANSLATE_LANGS in .env,
-      # e.g. add hr,sl,el,lt,lv,et if you track those shops heavily
-      LT_LOAD_ONLY: "${LIBRETRANSLATE_LANGS:-en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da}"
+      # languages en<->X pre-installed at boot; others download on demand.
+      # Trim to fewer languages to cut RAM/disk (e.g. add hr,sl,el,lt,lv,et).
+      ARGOS_LANGS: "${ARGOS_LANGS:-en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da}"
+      UVICORN_WORKERS: "${ARGOS_WORKERS:-2}"
     volumes:
-      - lt-models:/home/libretranslate/.local/share/argos-translate
+      - lt-models:/data
 
 volumes:
   lidlr-data:

@@ -9,7 +9,7 @@ import { TrackDialog } from "@/components/TrackDialog";
 import { DescriptionBox } from "@/components/DescriptionBox";
 import { convert, fmtEur, fmtLocal, getFxRates } from "@/lib/fx";
 import { emailConfigured } from "@/lib/mail";
-import { fmtDate } from "@/lib/format";
+import { countryFlag, fmtDate } from "@/lib/format";
 import { productImageSrcs } from "@/lib/images";
 
 export const dynamic = "force-dynamic";
@@ -104,7 +104,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
                 const was = best.oldPrice != null && best.currency && fx ? convert(best.oldPrice, best.currency, "EUR", fx) : best.oldPrice;
                 return (
                   <>
-                    <strong>{eur != null ? fmtEur(eur) : "—"}</strong> best price across {priced.length} countr{priced.length === 1 ? "y" : "ies"} ({best.countryCode})
+                    <strong>{eur != null ? fmtEur(eur) : "—"}</strong> best price across {priced.length} countr{priced.length === 1 ? "y" : "ies"} ({countryFlag(best.countryCode)} {best.countryCode})
                     {was != null && was > (eur ?? 0) ? <span style={{ color: "var(--red)" }}> · down from {fmtEur(was)}</span> : null}
                   </>
                 );
@@ -197,7 +197,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
             ) : (
               product.listings.map((l) => (
                 <tr key={l.id} className={best && l.id === best.id ? "best" : ""}>
-                  <td>{l.country?.name ?? l.countryCode}</td>
+                  <td>{countryFlag(l.countryCode)} {l.country?.name ?? l.countryCode}</td>
                   <td className="cell-eur">
                     {l.currentPrice != null && l.currency && fx
                       ? (() => {
@@ -221,13 +221,14 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
                         })()
                       : ""}
                   </td>
-                  <td>{l.stockOk ? (l.stockText ?? "in stock") : l.stockText || "out of stock"}</td>
-                  <td>{l.promo || ""}</td>
+                  {/* English text when translated, local-language fallback otherwise */}
+                  <td>{l.stockOk ? (l.stockTextEn ?? l.stockText ?? "in stock") : (l.stockTextEn ?? l.stockText) || "out of stock"}</td>
+                  <td>{l.promoEn ?? (l.promo || "")}</td>
                   <td>{l.priceUpdatedAt ? fmtDate(l.priceUpdatedAt) : ""}</td>
                   <td>
                     {l.url ? (
                       <a href={l.url} target="_blank" rel="noreferrer">
-                        {l.countryCode} shop ↗
+                        {countryFlag(l.countryCode)} shop ↗
                       </a>
                     ) : null}
                   </td>

@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { convert, fmtEur, fmtLocal, getFxRates, type FxRates } from "@/lib/fx";
+import { countryFlag } from "@/lib/format";
 
 export type CardProduct = {
   erpNumber: string;
@@ -18,6 +19,7 @@ export type CardListing = {
   currency?: string | null;
   stockOk: boolean;
   promo?: string | null;
+  promoEn?: string | null;
 };
 
 export async function ProductCard({ product, listing }: { product: CardProduct; listing?: CardListing }) {
@@ -54,15 +56,15 @@ export async function ProductCard({ product, listing }: { product: CardProduct; 
       ) : null}
       {listing && listing.currency && listing.currency !== "EUR" && local != null ? (
         <div className="meta local-price">
-          in {listing.countryCode}: {fmtLocal(local, listing.currency)}
+          in {countryFlag(listing.countryCode)} {listing.countryCode}: {fmtLocal(local, listing.currency)}
           {listing.oldPrice ? ` · was ${listing.oldPrice.toFixed(2)}` : ""}
         </div>
       ) : null}
       <div className="meta">
         <span className={`badge ${listing && !listing.stockOk ? "out" : listing?.promo ? "deal" : ""}`}>
-          {listing ? (listing.stockOk ? listing.countryCode : "out of stock") : product.brandName || ""}
+          {listing ? (listing.stockOk ? `${countryFlag(listing.countryCode)} ${listing.countryCode}` : "out of stock") : product.brandName || ""}
         </span>
-        {listing?.promo ? <span className="meta"> {listing.promo}</span> : null}
+        {listing?.promo ? <span className="meta"> {listing.promoEn ?? listing.promo}</span> : null}
       </div>
     </Link>
   );

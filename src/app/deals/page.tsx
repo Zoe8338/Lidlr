@@ -7,7 +7,7 @@ import { FilterButton, SortButton, ParamSelect, ViewToggle } from "@/components/
 import { PageNumbers } from "@/components/Pager";
 import { parsePriceOp, one, many } from "@/lib/search";
 import { convert, fmtEur, fmtLocal, getFxRates } from "@/lib/fx";
-import { fmtDate } from "@/lib/format";
+import { countryFlag, fmtDate } from "@/lib/format";
 import { productImageSrcs } from "@/lib/images";
 
 export const dynamic = "force-dynamic";
@@ -86,7 +86,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
         return {
           key: o.offerKey,
           erpNumber: o.erpNumber,
-          title: o.title,
+          title: o.titleEn ?? o.title,
           brand: o.brand || "",
           imageUrl: o.imageUrl,
           imageSrcs: o.imageUrl ? [`/api/img?u=${encodeURIComponent(o.imageUrl)}`] : undefined,
@@ -147,7 +147,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
           local: l.currency && l.currency !== "EUR" ? fmtLocal(l.currentPrice!, l.currency) : null,
           eurWas: eurWas ?? null,
           discount: eur != null && eurWas != null && eurWas > 0 ? Math.round(((eurWas - eur) / eurWas) * 100) : null,
-          promo: l.promo,
+          promo: l.promoEn ?? l.promo,
           online: l.online,
           date: l.priceUpdatedAt ?? l.product.lastSeen,
         } as Deal;
@@ -201,7 +201,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
           return {
             key: o.offerKey,
             erpNumber: o.erpNumber,
-            title: o.title,
+            title: o.titleEn ?? o.title,
             brand: o.brand || p?.brandName || p?.brandSlug || "",
             imageUrl: o.imageUrl ?? p?.imageUrl ?? null,
             imageSrcs: p ? productImageSrcs(p) : o.imageUrl ? [`/api/img?u=${encodeURIComponent(o.imageUrl)}`] : undefined,
@@ -331,7 +331,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
                 <option value="">Any</option>
                 {COUNTRIES.filter((c) => c.enabled).map((c) => (
                   <option key={c.code} value={c.code}>
-                    {c.name} ({c.code})
+                    {countryFlag(c.code)} {c.name} ({c.code})
                   </option>
                 ))}
               </select>
@@ -428,7 +428,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
                       {d.eurWas != null ? fmtEur(d.eurWas) : ""}
                     </td>
                   )}
-                  <td>{d.countryCode}</td>
+                  <td>{countryFlag(d.countryCode)} {d.countryCode}</td>
                   {week === "next" ? null : <td className="pp-promo">{d.promo || ""}</td>}
                   <td>{fmtDate(d.date)}</td>
                 </tr>

@@ -67,7 +67,6 @@ export async function adminRunJob(formData: FormData) {
 
   const { runCrawl } = await import("@/lib/lidl/crawler");
   const { fetchLeaflets, evaluateLeafletOffers } = await import("@/lib/leaflets");
-  const { backfillTitles } = await import("@/lib/backfill");
   const { fetchManuals } = await import("@/lib/manuals");
   const { fetchImages } = await import("@/lib/images");
   const { reconcileTranslations } = await import("@/lib/reconcile");
@@ -96,12 +95,22 @@ export async function adminRunJob(formData: FormData) {
         `${await evaluateLeafletOffers()} notifications created`,
       );
       break;
-    case "titles":
-      void runJob("translate missing titles", async () => {
-        const r = await backfillTitles({ max });
-        return JSON.stringify(r);
+    case "titles": {
+      void runJob("translate everything", async () => {
+        const { translateEverything } = await import("@/lib/translateAll");
+        const lines: string[] = [];
+        const r = await translateEverything({
+          max,
+          log: (line) => {
+            lines.push(line);
+            if (lines.length > 40) lines.shift();
+            console.log(`[translate-all] ${line}`);
+          },
+        });
+        return JSON.stringify(r, null, 2) + (lines.length ? `\n${lines.join("\n")}` : "");
       });
       break;
+    }
     case "manuals":
       void runJob("manuals + descriptions", async () =>
         JSON.stringify(await fetchManuals({ maxPerRun: max ?? 150 })),
@@ -174,6 +183,47 @@ async function storePdfBuffer(cc: string, flyerId: string, buf: Buffer): Promise
   fs.mkdirSync(leafletDir(cc), { recursive: true });
   fs.writeFileSync(leafletPdfPath(cc, flyerId), buf);
   return { sha256: createHash("sha256").update(buf).digest("hex"), sizeBytes: buf.length };
+}
+
+// Downloads a PDF from a pasted link (same headers the leaflet crawler uses
+// so Lidl's CDN serves it). Used by the admin PDF control as an alternative
+// to browser uploads, which choke on multi-MB bodies behind reverse proxies.
+const PDF_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
+async function downloadPdfFromUrl(url: string): Promise<Buffer> {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new Error("That PDF link is not a valid URL");
+  }
+  if (!/^https?:$/.test(u.protocol)) throw new Error("PDF link must start with http:// or https://");
+  let r: Response;
+  try {
+    r = await fetch(u, {
+      headers: { "user-agent": PDF_UA, accept: "application/pdf,*/*" },
+      redirect: "follow",
+      signal: AbortSignal.timeout(90_000),
+    });
+  } catch {
+    throw new Error("Could not reach that PDF link (network error or timeout)");
+  }
+  if (!r.ok) throw new Error(`PDF link answered HTTP ${r.status} — check the link is public/direct`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (buf.subarray(0, 5).toString() !== "%PDF-") throw new Error("That link did not return a PDF (missing %PDF- header)");
+  if (buf.length > maxPdfMb() * 1024 * 1024) throw new Error(`PDF larger than ${maxPdfMb()} MB`);
+  return buf;
+}
+
+// The one PDF source for set/create: an uploaded file wins; otherwise the
+// selected server PDF; otherwise a pasted link is downloaded by the server.
+async function pdfSource(formData: FormData, cc: string, flyerId: string): Promise<{ sha256: string; sizeBytes: number } | null> {
+  const uploaded = await pdfFromForm(formData);
+  if (uploaded) return storePdfBuffer(cc, flyerId, uploaded);
+  const src = path.basename(String(formData.get("src") || ""));
+  if (src.endsWith(".pdf")) return adoptServerPdf(cc, src, flyerId);
+  const link = strOrNull(formData.get("url"), 1000);
+  if (link) return storePdfBuffer(cc, flyerId, await downloadPdfFromUrl(link));
+  return null;
 }
 
 // Shared field parser for create + edit: every Leaflet column is editable.
@@ -252,17 +302,8 @@ export async function adminCreateLeaflet(formData: FormData) {
     if (!f.name) throw new Error("Name is required");
     if (!/^[A-Z]{2}$/.test(f.countryCode)) throw new Error("Country code must be two letters (e.g. PT)");
     const flyerId = f.flyerId || randomUUID();
-    const uploaded = await pdfFromForm(formData);
-    let pdf: { sha256: string; sizeBytes: number } | null = null;
-    if (uploaded) {
-      pdf = await storePdfBuffer(f.countryCode, flyerId, uploaded);
-    } else {
-      // no file chosen — adopt a PDF already on the server if one was picked
-      const src = path.basename(String(formData.get("src") || ""));
-      if (src.endsWith(".pdf")) {
-        pdf = await adoptServerPdf(f.countryCode, src, flyerId);
-      }
-    }
+    // uploaded file wins; else server PDF; else a pasted link is downloaded
+    const pdf = await pdfSource(formData, f.countryCode, flyerId);
     const row = await prisma.leaflet.create({
       data: {
         ...f,
@@ -297,30 +338,24 @@ async function adoptServerPdf(cc: string, src: string, flyerId: string): Promise
   return { sha256: createHash("sha256").update(content).digest("hex"), sizeBytes: content.length };
 }
 
-// One action for both ways of setting a leaflet's archived PDF: an uploaded
-// file wins; otherwise the selected server PDF (from the `src` dropdown) is
-// used. This is what makes "choose from the menu" actually work.
+// One action for all ways of setting a leaflet's archived PDF: an uploaded
+// file wins; otherwise the selected server PDF (from the `src` dropdown);
+// otherwise a pasted PDF link is downloaded by the server itself. This is
+// what makes "choose from the menu" and "fetch by link" actually work.
 export async function adminSetLeafletPdf(formData: FormData) {
   await guard();
   try {
     const id = Number(formData.get("id") || 0);
     const leaflet = await prisma.leaflet.findUnique({ where: { id } });
     if (!leaflet) throw new Error("Leaflet not found");
-    const buf = await pdfFromForm(formData);
-    let sha256: string;
-    let sizeBytes: number;
-    if (buf) {
-      ({ sha256, sizeBytes } = await storePdfBuffer(leaflet.countryCode, leaflet.flyerId, buf));
-      setFlash(`Uploaded PDF for #${id} (${(sizeBytes / 1024 / 1024).toFixed(1)} MB).`);
-    } else {
-      const src = path.basename(String(formData.get("src") || ""));
-      if (!src.endsWith(".pdf")) throw new Error("Choose a file to upload or pick a PDF from the server list first");
-      ({ sha256, sizeBytes } = await adoptServerPdf(leaflet.countryCode, src, leaflet.flyerId));
-      setFlash(`Attached ${src} to leaflet #${id} (${(sizeBytes / 1024 / 1024).toFixed(1)} MB).`);
-    }
+    const link = strOrNull(formData.get("url"), 1000);
+    const pdf = await pdfSource(formData, leaflet.countryCode, leaflet.flyerId);
+    if (!pdf) throw new Error("Choose a file, pick a PDF from the server list, or paste a PDF link first");
+    const how = (await pdfFromForm(formData)) ? "Uploaded" : !link && String(formData.get("src") || "").endsWith(".pdf") ? `Attached ${path.basename(String(formData.get("src")))}` : "Fetched from link";
+    setFlash(`${how} PDF for #${id} (${(pdf.sizeBytes / 1024 / 1024).toFixed(1)} MB).`);
     await prisma.leaflet.update({
       where: { id },
-      data: { sha256, sizeBytes, pdfStored: true, archivedAt: new Date() },
+      data: { sha256: pdf.sha256, sizeBytes: pdf.sizeBytes, pdfStored: true, archivedAt: new Date() },
     });
   } catch (err) {
     setFlash(err instanceof Error ? err.message : String(err), false);

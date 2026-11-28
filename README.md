@@ -90,9 +90,9 @@ stops the built-in scheduler.
 | `npm run crawl -- --countries=DE,FR,PT --max=100` | Crawl named countries (all `≤ max` items per brand), upsert products/prices. Add `--brands=crivit,parkside` to narrow, `--notify` to also evaluate + send notifications, `--leaflets` / `--manuals=<n>` to include those passes, `--no-manuals` to skip the automatic manual+description pass. |
 | `npm run refresh -- --countries=DE,AT,FR,IT,ES,NL,BE,PL,PT --max=100` | **One command: crawl + ParkPrice import.** Flags go to the crawl; `--pp-\*` flags go to the import (`--pp-max=500`, `--pp-delay=5000`, `--pp-offset`, `--pp-refetch`, `--pp-dry-run`); `--no-parkprice` for crawl only. |
 | `npm run parkprice -- --max=500` | Import ParkPrice product metadata only (English titles, IAN match, images **and manual PDF links**) for products we also track. Polite: single-threaded, 3 s between requests, resumable via `data/parkprice-progress.json`; `--probe=20` samples without writes, `--dry-run` parses without writing. |
-| `npm run repair` | **Check every product and fix what's missing:** reports foreign rows, then backfills missing English titles, missing descriptions/specs, missing manuals and missing image archives in one pass. `-- --limit=500` caps per-phase count, `-- --prune` additionally **deletes** the foreign products (dry report by default); repeat runs (or a cron) drain the rest — everything is idempotent. Translation runs on the bundled LibreTranslate sidecar with growing backoff, so a hiccup just slows the run, it doesn't end it. |
+| `npm run repair` | **Check every product and fix what's missing:** reports foreign rows, then backfills missing English titles, missing descriptions/specs, missing manuals and missing image archives in one pass. `-- --limit=500` caps per-phase count, `-- --prune` additionally **deletes** the foreign products (dry report by default); repeat runs (or a cron) drain the rest — everything is idempotent. Translation runs on the bundled Argos Translate sidecar with growing backoff, so a hiccup just slows the run, it doesn't end it. |
 | `npm run translate -- --limit=200` | Backfill English titles only (`-- --dry-run` previews). Also used by `refresh`/`repair`. |
-| `npm run reconcile -- --limit=400` | **Translation double-check** (also runs automatically every 24 h): re-translates a rotating batch through Google and fixes stored titles/descriptions/specs that are empty, untranslated, `LT:` artifacts, or differ from Google. `-- --dry-run` previews, `-- --limit` caps the batch. |
+| `npm run reconcile -- --limit=400` | **Translation double-check** (also runs automatically every 24 h): re-translates a rotating batch through the Argos sidecar and fixes stored titles/descriptions/specs that are empty, untranslated, `LT:` artifacts, or differ from Google. `-- --dry-run` previews, `-- --limit` caps the batch. |
 | `npm run prune` | List products whose brand/title is not a tracked Lidl own-brand (sponsored search results that slipped in before brand filtering). `-- --apply` deletes them **and** their listings/snapshots/trackings/manuals. Dry run by default. |
 | `npm run manuals -- --countries=DE --max=50` | Manual + description pass only: visits product pages, archives manual PDFs (sha256-deduped) and captures description/specs. |
 | `npm run images -- --max=400` | Image-archive pass only: copies product images into `data/images/` (sha256-deduped) and switches the app to serve them from `/api/images/...`. Runs automatically after crawls; `-- --max` caps products per run. |
@@ -184,20 +184,23 @@ description and short highlight/spec lines (e.g. "Gewicht: 2 kg"):
 ## Auto-translated names
 
 Set `AUTO_TRANSLATE=1` (default in docker-compose) and every newly crawled
-product title is translated to `TRANSLATE_TARGET` (default `en`) through a
-two-provider chain:
+product title is translated to `TRANSLATE_TARGET` (default `en`) by the
+**bundled Argos Translate sidecar** — a fully local machine-translation engine
+running on your own box. No API keys, no external requests, no rate limits.
 
-1. **Mistral AI first** (when `MISTRAL_API_KEY` is set in `.env`) — best
-   quality, EU-hosted, very cheap in batches; model via `MISTRAL_MODEL`
-   (default `mistral-small-latest`).
-2. **Bundled LibreTranslate sidecar finishes it all** — when Mistral refuses
-   (429/timeout/error), the local sidecar completes the request; no rate
-   limits. With no Mistral key, everything runs locally.
+What gets translated:
 
-A **24-hour double-check** runs automatically: a scheduled pass re-translates a
-rotating batch (`RECONCILE_LIMIT`, default 400) of already-translated products
-through the same chain and fixes whatever is wrong — empty values, untranslated
-originals, or values that don't match the fresh translation.
+- product titles (`Product.titleEn`),
+- descriptions and spec tables (`descriptionEn`, `specsEn`),
+- the price-table texts per country — stock status and promo labels
+  (`Listing.stockTextEn`, `Listing.promoEn`),
+- leaflet-offer titles for current and upcoming leaflets (`LeafletOffer.titleEn`).
+
+The **"Translate everything" job on the admin dashboard** fills every missing
+English text in one idempotent pass — only untranslated rows are touched, so
+you can re-run it as often as you like. It also runs automatically over
+time (crawls translate new rows, and a 24-hour double-check re-translates a
+rotating batch (`RECONCILE_LIMIT`, default 400) to fix anything stale).
 
 Translations are:
 
@@ -210,21 +213,24 @@ Translations are:
 
 Failures degrade silently — the original name is kept and retried next run.
 
-### Bundled LibreTranslate
+### Bundled Argos Translate
 
-docker-compose ships a `libretranslate` service (`libretranslate/libretranslate:latest`,
-web UI disabled). On **first start it downloads the language models
-(~5 minutes, ~2 GB disk)** — until it's ready, translations simply fail and
-keep the original text; they're retried automatically by later passes, so
-nothing breaks. Models persist in the `lt-models` volume.
+docker-compose builds a small Argos Translate sidecar (`docker/argos.Dockerfile`,
+container `lidlr-translate`, internal port 5000) that speaks the same API shape
+translate.ts expects. On **first start it downloads the language models
+(~5 minutes, ~2 GB disk)** — until a pair is ready, translations for it simply
+fail and keep the original text; they're retried automatically by later passes,
+so nothing breaks. Models persist in the `lt-models` volume (the same volume
+LibreTranslate used — identical on-disk layout, so existing models are
+reused, not re-downloaded).
 
-- Opt out: set `LIBRETRANSLATE_URL=` (empty) in `.env` and remove the service
-  with `docker compose up -d --build --remove-orphans` (translation then runs
-  on Mistral alone; disable that too for no translation).
-- External instance: `LIBRETRANSLATE_URL=https://my-lt.example.com` (+
-  `LIBRETRANSLATE_API_KEY` if it needs one).
-- Trim RAM: `LIBRETRANSLATE_LANGS=en,de,fr,pl,pt,es` in `.env` limits loaded
-  models (default covers 16 languages, model update disabled).
+- `ARGOS_LANGS` in `.env` pre-installs `en<->X` model pairs at boot (default:
+  `en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da`); any other needed pair is
+  downloaded on demand at first use. Trim the list to cut RAM/disk.
+- Point the app at an external instance instead: set `ARGOS_URL` in `.env`
+  (leave it at the compose default `http://argos:5000` when self-hosting).
+- Disable translation entirely: set `AUTO_TRANSLATE=` (empty).
+- No `MISTRAL_API_KEY` is used any more — remove it from `.env` if present.
 
 ### ParkPrice catalog import (optional)
 
@@ -289,7 +295,7 @@ so the dashboard stays unlisted). It has six tabs:
   users, trackings) and per-country crawler state (last crawl / last leaflet
   fetch), plus the status of the last background job.
 - **Jobs** — start crawls (all storefronts or one country), leaflet fetches,
-  and maintenance passes: missing-title translation, manuals + descriptions,
+  and maintenance passes: **Translate everything** (titles, descriptions, spec tables, price-table stock/promo texts, and leaflet-offer titles in one idempotent pass), manuals + descriptions,
   image archiving, translation double-check (reconcile), offer re-evaluation,
   and **Import from ParkPrice** (walks park-price.com politely, matches its
   pages to our products via Lidl IAN, fills English titles/images and imports
@@ -299,8 +305,11 @@ so the dashboard stays unlisted). It has six tabs:
   chosen country's leaflets grouped by year → month. Every field is editable
   (name, title, flyer ID, country, validity dates, cover/PDF/view URLs, pages,
   size, sha256, archived/fetched timestamps). Each leaflet has one combined
-  document control: **upload a PDF file or pick any PDF already on the server**
-  (files in use by another leaflet get copied, unclaimed ones get adopted).
+  document control: **upload a PDF file, pick any PDF already on the server, or
+  paste a PDF link — the server downloads it itself** (files in use by another
+  leaflet get copied, unclaimed ones get adopted; a pasted link is fetched with
+  the same browser-like request the leaflet crawler uses, so multi-MB flyers
+  never have to pass through your browser).
   You can also add a brand-new leaflet (with auto-generated flyer ID) or delete
   one (removes its archived PDF and offers too). Moving a leaflet to another
   country or flyer ID moves its archived PDF with it. The public archive's

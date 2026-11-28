@@ -1,5 +1,5 @@
 // Double-check pass (24 h cadence, also `npm run reconcile`): re-translate a
-// rotating batch of already-translated products through the LibreTranslate
+// rotating batch of already-translated products through the Argos Translate
 // sidecar and compare against what is stored. Whatever is wrong is fixed —
 // stored value missing/empty or identical to the untranslated original, or
 // different from the sidecar's fresh output (which is the reference). Values
