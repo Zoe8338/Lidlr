@@ -15,6 +15,9 @@ export default async function TrackingPage() {
   if (!user) {
     return (
       <div>
+        <div className="page-back">
+          <BackButton fallback="/" label="Back" />
+        </div>
         <h1 style={{ margin: "24px 0 8px" }}>Tracking</h1>
         <p className="notice">
           Save any product with one click and get notified by email or WhatsApp when its price drops, it becomes
