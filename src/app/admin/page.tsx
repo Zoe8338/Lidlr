@@ -516,8 +516,8 @@ async function Leaflets({ cc }: { cc: string | null }) {
           <label className="meta">…and/or upload a PDF now
             <input className="input" type="file" name="pdf" accept="application/pdf" />
           </label>
-          <label className="meta">or paste a PDF link (server downloads it)
-            <input className="input" type="url" name="url" placeholder="https://…/flyer.pdf" style={{ width: 320 }} />
+          <label className="meta" style={{ flex: "1 1 240px", minWidth: 0, maxWidth: 420 }}>or paste a PDF link (server downloads it)
+            <input className="input" type="url" name="url" placeholder="https://…/flyer.pdf" style={{ width: "100%" }} />
           </label>
           <button className="button" type="submit">Create leaflet</button>
         </div>
@@ -563,8 +563,8 @@ async function Leaflets({ cc }: { cc: string | null }) {
                             <input className="input" type="file" name="pdf" accept="application/pdf" />
                           </label>
                           {serverPdfs.length ? serverPdfSelect() : null}
-                          <label className="meta">or paste a PDF link (server downloads it)
-                            <input className="input" type="url" name="url" placeholder="https://…/flyer.pdf" style={{ width: 320 }} />
+                          <label className="meta" style={{ flex: "1 1 240px", minWidth: 0, maxWidth: 420 }}>or paste a PDF link (server downloads it)
+                            <input className="input" type="url" name="url" placeholder="https://…/flyer.pdf" style={{ width: "100%" }} />
                           </label>
                         </div>
                         <div>
@@ -601,7 +601,7 @@ function InfoTableEditor({ erp, specsRaw }: { erp: string; specsRaw: string | nu
         <input type="hidden" name="erp" value={erp} />
         <input type="hidden" name="specCount" value={rows.length} />
         {rows.map((r, i) => (
-          <div key={i} style={{ display: "grid", gridTemplateColumns: "minmax(120px, 1fr) 2fr auto", gap: 8, alignItems: "center" }}>
+          <div key={i} className="spec-row">
             <input className="input" name={`specK${i}`} defaultValue={r.k} placeholder="label" />
             <input className="input" name={`specV${i}`} defaultValue={r.v} placeholder="value" />
             <label className="check" style={{ margin: 0 }}>
@@ -611,7 +611,7 @@ function InfoTableEditor({ erp, specsRaw }: { erp: string; specsRaw: string | nu
         ))}
         <div className="meta">Add up to three new rows (label → value) per save:</div>
         {[0, 1, 2].map((i) => (
-          <div key={i} style={{ display: "grid", gridTemplateColumns: "minmax(120px, 1fr) 2fr", gap: 8 }}>
+          <div key={i} className="spec-row-new">
             <input className="input" name={`newK${i}`} placeholder="new label" />
             <input className="input" name={`newV${i}`} placeholder="new value" />
           </div>
@@ -849,8 +849,8 @@ async function Products({ q, filter, page, keep, drop }: { q: string; filter: st
         <div style={{ display: "grid", gap: 10, marginTop: 10 }}>
           <form method="get" action="/admin" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <input type="hidden" name="tab" value="products" />
-            <input className="input" name="keep" placeholder="keep ERP…" style={{ width: 180 }} />
-            <input className="input" name="drop" placeholder="merge (delete) ERP…" style={{ width: 180 }} />
+            <input className="input" name="keep" placeholder="keep ERP…" style={{ flex: "1 1 150px", minWidth: 0, maxWidth: 220 }} />
+            <input className="input" name="drop" placeholder="merge (delete) ERP…" style={{ flex: "1 1 150px", minWidth: 0, maxWidth: 220 }} />
             <button className="button" type="submit">Preview merge</button>
           </form>
           <span className="meta">
@@ -872,7 +872,7 @@ async function Products({ q, filter, page, keep, drop }: { q: string; filter: st
             </div>
             <form action={adminSaveProduct} style={{ display: "grid", gap: 10, marginTop: 10 }}>
               <input type="hidden" name="erp" value={p.erpNumber} />
-              <div style={{ display: "grid", gap: 10, gridTemplateColumns: "1fr 1fr" }}>
+              <div style={{ display: "grid", gap: 10, gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))" }}>
                 <label className="meta">title (original)
                   <input className="input" name="title" defaultValue={p.title} style={{ width: "100%" }} />
                 </label>
@@ -1502,7 +1502,7 @@ async function System() {
 
 // ---- Media tab -------------------------------------------------------------
 
-type MediaFile = { name: string; rel: string; size: number };
+type MediaFile = { name: string; rel: string; size: number; mtime: number };
 
 function listMedia(root: string, relPrefix = ""): MediaFile[] {
   if (!fs.existsSync(root)) return [];
@@ -1512,7 +1512,8 @@ function listMedia(root: string, relPrefix = ""): MediaFile[] {
     if (e.isDirectory()) out.push(...listMedia(path.join(root, e.name), rel));
     else if (e.isFile()) {
       try {
-        out.push({ name: e.name, rel, size: fs.statSync(path.join(root, e.name)).size });
+        const st = fs.statSync(path.join(root, e.name));
+        out.push({ name: e.name, rel, size: st.size, mtime: st.mtimeMs });
       } catch {
         // vanished mid-listing — ignore
       }
@@ -1523,7 +1524,71 @@ function listMedia(root: string, relPrefix = ""): MediaFile[] {
 
 const MEDIA_PAGE = 50;
 
-async function Media({ kind, page }: { kind: string; page: number }) {
+// Which database row(s) reference each stored file, resolved up front with
+// three cheap queries so search/filter/sort/pagination can run in memory.
+type Claim = { label: string; href?: string };
+async function mediaClaims(): Promise<Map<string, Claim>> {
+  const claims = new Map<string, Claim>();
+  const products = await prisma.product.findMany({
+    where: { storedImages: { not: null } },
+    select: { erpNumber: true, storedImages: true },
+  });
+  const imageCount = new Map<string, { n: number; erp: string }>();
+  for (const p of products) {
+    try {
+      const list = JSON.parse(p.storedImages!);
+      if (!Array.isArray(list)) continue;
+      for (const name of list) {
+        if (typeof name !== "string") continue;
+        const cur = imageCount.get(name);
+        imageCount.set(name, { n: (cur?.n ?? 0) + 1, erp: cur?.erp ?? p.erpNumber });
+      }
+    } catch {
+      // unparseable stored JSON — skip this product
+    }
+  }
+  for (const [name, { n, erp }] of imageCount) {
+    claims.set(`images/${name}`, { label: `${n} product${n === 1 ? "" : "s"}`, href: `/products/${erp}` });
+  }
+  const leaflets = await prisma.leaflet.findMany({
+    where: { pdfStored: true },
+    select: { id: true, flyerId: true, name: true, countryCode: true },
+  });
+  for (const l of leaflets) {
+    claims.set(`leaflets/${l.countryCode}/${l.flyerId}.pdf`, {
+      label: `leaflet #${l.id} (${l.countryCode} · ${l.name})`,
+      href: `/admin?tab=leaflets&cc=${l.countryCode}`,
+    });
+  }
+  const manuals = await prisma.manual.findMany({
+    where: { storedPath: { not: null } },
+    select: { erpNumber: true, title: true, storedPath: true },
+  });
+  for (const m of manuals) {
+    if (!m.storedPath) continue;
+    claims.set(m.storedPath, { label: `${m.erpNumber} — ${m.title.slice(0, 40)}`, href: `/products/${m.erpNumber}` });
+  }
+  return claims;
+}
+
+const MEDIA_FILTERS: readonly (readonly [string, string])[] = [
+  ["", "All files"],
+  ["unclaimed", "Unclaimed only"],
+  ["used", "In use only"],
+];
+
+const MEDIA_SORTS: readonly (readonly [string, string])[] = [
+  ["new", "Newest first"],
+  ["name", "Name (A–Z)"],
+  ["size", "Largest first"],
+];
+
+function fmtMediaSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+async function Media({ kind, page, q, filter, sort }: { kind: string; page: number; q: string; filter: string; sort: string }) {
   const dataDirPath = dataDir();
   const kinds = [
     { id: "images", label: "Product images", dir: "images" },
@@ -1536,27 +1601,96 @@ async function Media({ kind, page }: { kind: string; page: number }) {
   });
   const active = stats.find((s) => s.id === kind);
 
-  let rows: { f: MediaFile; usedBy: string | null }[] = [];
+  let rows: { f: MediaFile; usedBy: Claim | null }[] = [];
   let pageCount = 1;
+  let shownTotal = 0;
   if (active) {
-    pageCount = Math.max(1, Math.ceil(active.files.length / MEDIA_PAGE));
-    const slice = active.files.slice((page - 1) * MEDIA_PAGE, page * MEDIA_PAGE);
-    rows = await Promise.all(
-      slice.map(async (f) => {
-        if (active.id === "images") {
-          const n = await prisma.product.count({ where: { storedImages: { contains: f.name } } });
-          return { f, usedBy: n ? `${n} product${n === 1 ? "" : "s"}` : null };
-        }
-        if (active.id === "leaflets") {
-          const cc = f.rel.split("/")[0];
-          const l = await prisma.leaflet.findFirst({ where: { flyerId: f.name.replace(/\.pdf$/, "") }, select: { id: true, name: true, countryCode: true } });
-          return { f, usedBy: l ? `leaflet #${l.id} (${l.countryCode} · ${l.name})` : null };
-        }
-        const m = await prisma.manual.findFirst({ where: { storedPath: { contains: f.name } }, select: { erpNumber: true, title: true } });
-        return { f, usedBy: m ? `${m.erpNumber} — ${m.title.slice(0, 40)}` : null };
-      }),
-    );
+    const claims = await mediaClaims();
+    const needle = q.toLowerCase();
+    rows = active.files
+      .filter((f) => (needle ? f.rel.toLowerCase().includes(needle) : true))
+      .filter((f) => {
+        const used = claims.has(`${active.id}/${f.rel}`);
+        return filter === "unclaimed" ? !used : filter === "used" ? used : true;
+      })
+      .sort((a, b) =>
+        sort === "name"
+          ? a.rel.localeCompare(b.rel)
+          : sort === "size"
+            ? b.size - a.size
+            : b.mtime - a.mtime,
+      )
+      .map((f) => ({ f, usedBy: claims.get(`${active.id}/${f.rel}`) ?? null }));
+    shownTotal = rows.length;
+    pageCount = Math.max(1, Math.ceil(rows.length / MEDIA_PAGE));
+    page = Math.min(page, pageCount);
+    rows = rows.slice((page - 1) * MEDIA_PAGE, page * MEDIA_PAGE);
   }
+  const mediaQs = (p: number) =>
+    `/admin?tab=media&kind=${kind}&mq=${encodeURIComponent(q)}&mf=${encodeURIComponent(filter)}&ms=${encodeURIComponent(sort)}&page=${p}`;
+
+  const mediaCard = (kindId: string, f: MediaFile, usedBy: Claim | null) => {
+    // adminDeleteMedia expects: kind image|leaflet|manual; images and leaflets
+    // take the bare file name (leaflets also the country code), manuals the
+    // path relative to data/manuals.
+    const actionKind = kindId === "images" ? "image" : kindId === "leaflets" ? "leaflet" : "manual";
+    const actionFile = kindId === "manuals" ? f.rel : f.name;
+    const deleteForm = (
+      <details>
+        <summary className="button ghost" style={{ display: "inline-flex", alignItems: "center", color: "var(--red)", borderColor: "#f0c9c9" }}>
+          Delete…
+        </summary>
+        <form action={adminDeleteMedia} style={{ marginTop: 8 }}>
+          {kindId === "leaflets" ? <input type="hidden" name="cc" value={f.rel.split("/")[0]} /> : null}
+          <input type="hidden" name="kind" value={actionKind} />
+          <input type="hidden" name="file" value={actionFile} />
+          <button className="button danger" type="submit">Confirm delete</button>
+        </form>
+      </details>
+    );
+    const meta = (
+      <div className="media-meta">
+        <span className="badge">{fmtMediaSize(f.size)}</span>
+        {usedBy ? (
+          <span className="badge new">{usedBy.label}</span>
+        ) : (
+          <span className="badge out">unclaimed</span>
+        )}
+      </div>
+    );
+    if (kindId === "images") {
+      return (
+        <div key={f.rel} className={`card${usedBy ? "" : " media-unclaimed"}`}>
+          <a href={`/api/images/${encodeURIComponent(f.name)}`} target="_blank" rel="noreferrer">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img className="media-thumb" src={`/api/images/${encodeURIComponent(f.name)}`} alt={f.name} loading="lazy" />
+          </a>
+          <div className="media-name" title={f.rel}>{f.name}</div>
+          {meta}
+          <div className="media-actions">
+            {usedBy?.href ? <a className="button ghost" href={usedBy.href}>Open product ↗</a> : null}
+            {deleteForm}
+          </div>
+        </div>
+      );
+    }
+    const viewHref = `/view/pdf?url=${encodeURIComponent(`/admin/api/media?file=${encodeURIComponent(`${kindId}/${f.rel}`)}`)}&title=${encodeURIComponent(f.name)}`;
+    return (
+      <div key={f.rel} className={`card${usedBy ? "" : " media-unclaimed"}`}>
+        <a className="media-pdf" href={viewHref}>
+          <em>PDF</em>
+          {fmtMediaSize(f.size)}
+        </a>
+        <div className="media-name" title={f.rel}>{f.name}</div>
+        {meta}
+        <div className="media-actions">
+          <a className="button ghost" href={viewHref}>View</a>
+          {usedBy?.href ? <a className="button ghost" href={usedBy.href}>Open ↗</a> : null}
+          {deleteForm}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <>
@@ -1572,46 +1706,54 @@ async function Media({ kind, page }: { kind: string; page: number }) {
             <div className="meta">
               {s.files.length} file{s.files.length === 1 ? "" : "s"} · {(s.total / 1024 / 1024 / 1024).toFixed(2)} GB
             </div>
-            <div className="meta">browse &amp; delete →</div>
+            <div className="meta">browse &amp; manage →</div>
           </Link>
         ))}
       </div>
 
       {active ? (
         <>
-          <h2 style={{ marginTop: 24 }}>
-            {active.label} — page {page}/{pageCount}
-          </h2>
+          <form method="get" action="/admin" className="toolbar" style={{ marginTop: 20 }}>
+            <input type="hidden" name="tab" value="media" />
+            <input type="hidden" name="kind" value={active.id} />
+            <input className="input" type="search" name="mq" defaultValue={q} placeholder="Search by file name…" style={{ flex: "1 1 200px" }} />
+            <select className="input" name="mf" defaultValue={filter}>
+              {MEDIA_FILTERS.map(([id, label]) => (
+                <option key={id} value={id}>{label}</option>
+              ))}
+            </select>
+            <select className="input" name="ms" defaultValue={sort}>
+              {MEDIA_SORTS.map(([id, label]) => (
+                <option key={id} value={id}>{label}</option>
+              ))}
+            </select>
+            <button className="button" type="submit">Apply</button>
+          </form>
           <p className="meta">
-            “used by” shows what references the file. Deleting a used file is safe: leaflets flip to
-            “cover only”, manuals re-fetch on the next pass, products fall back to their other images.
+            {shownTotal} file{shownTotal === 1 ? "" : "s"} · page {page}/{pageCount}. “Unclaimed” files are not
+            referenced by any product, leaflet or manual row. Deleting is safe: leaflets flip to “cover only”,
+            manuals re-fetch on the next pass, products fall back to their other images.
           </p>
-          <div style={{ display: "grid", gap: 8 }}>
-            {rows.map(({ f, usedBy }) => (
-              <form key={f.rel} action={adminDeleteMedia} className="card" style={{ padding: "10px 14px", display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-                <input type="hidden" name="kind" value={active.id} />
-                <input type="hidden" name="file" value={f.rel} />
-                <code style={{ flex: "1 1 260px", fontSize: 12, wordBreak: "break-all" }}>{f.rel}</code>
-                <span className="meta">{(f.size / 1024 / 1024).toFixed(2)} MB</span>
-                <span className="meta" style={{ color: usedBy ? "inherit" : "crimson" }}>
-                  {usedBy ?? "unclaimed"}
-                </span>
-                <button className="button ghost" type="submit" style={{ color: "crimson", borderColor: "crimson" }}>Delete</button>
-              </form>
-            ))}
-            {rows.length === 0 ? <div className="empty">Nothing stored here yet.</div> : null}
-          </div>
+          {rows.length ? (
+            <div className="media-grid">
+              {rows.map(({ f, usedBy }) => mediaCard(active.id, f, usedBy))}
+            </div>
+          ) : (
+            <div className="empty">
+              {active.files.length === 0 ? "Nothing stored here yet." : "No files match the search/filter."}
+            </div>
+          )}
           {pageCount > 1 ? (
             <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
-              {page > 1 ? <Link className="button ghost" href={`/admin?tab=media&kind=${active.id}&page=${page - 1}`}>← Prev</Link> : null}
+              {page > 1 ? <Link className="button ghost" href={mediaQs(page - 1)}>← Prev</Link> : null}
               {Array.from({ length: pageCount }, (_, i) => i + 1)
                 .filter((n) => Math.abs(n - page) <= 3 || n === 1 || n === pageCount)
                 .map((n) => (
-                  <Link key={n} className="button ghost" href={`/admin?tab=media&kind=${active.id}&page=${n}`} style={n === page ? { background: "var(--accent)", color: "var(--on-accent, #fff)", borderColor: "transparent" } : undefined}>
+                  <Link key={n} className="button ghost" href={mediaQs(n)} style={n === page ? { background: "var(--accent)", color: "var(--on-accent, #fff)", borderColor: "transparent" } : undefined}>
                     {n}
                   </Link>
                 ))}
-              {page < pageCount ? <Link className="button ghost" href={`/admin?tab=media&kind=${active.id}&page=${page + 1}`}>Next →</Link> : null}
+              {page < pageCount ? <Link className="button ghost" href={mediaQs(page + 1)}>Next →</Link> : null}
             </div>
           ) : null}
         </>
@@ -1625,7 +1767,7 @@ async function Media({ kind, page }: { kind: string; page: number }) {
 export default async function AdminPage({
   searchParams,
 }: {
-  searchParams: Promise<{ tab?: string; q?: string; cc?: string; kind?: string; page?: string; ppage?: string; filter?: string; keep?: string; drop?: string }>;
+  searchParams: Promise<{ tab?: string; q?: string; cc?: string; kind?: string; page?: string; ppage?: string; filter?: string; keep?: string; drop?: string; mq?: string; mf?: string; ms?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect("/login?next=/admin");
@@ -1646,6 +1788,9 @@ export default async function AdminPage({
   const filter = (sp.filter || "").trim().slice(0, 20);
   const keep = (sp.keep || "").trim().slice(0, 40);
   const drop = (sp.drop || "").trim().slice(0, 40);
+  const mq = (sp.mq || "").trim().slice(0, 120);
+  const mf = ["unclaimed", "used"].includes(sp.mf || "") ? sp.mf! : "";
+  const ms = ["name", "size"].includes(sp.ms || "") ? sp.ms! : "new";
 
   return (
     <div>
@@ -1662,7 +1807,7 @@ export default async function AdminPage({
       {tab === "quality" ? <Quality /> : null}
       {tab === "prices" ? <Prices /> : null}
       {tab === "leaflets" ? <Leaflets cc={cc} /> : null}
-      {tab === "media" ? <Media kind={mediaKind} page={page} /> : null}
+      {tab === "media" ? <Media kind={mediaKind} page={page} q={mq} filter={mf} sort={ms} /> : null}
       {tab === "jobs" ? <Jobs /> : null}
       {tab === "countries" ? <Countries /> : null}
       {tab === "notifications" ? <Notifications page={page} /> : null}
