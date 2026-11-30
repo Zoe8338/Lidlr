@@ -248,8 +248,8 @@ export default async function Products({ searchParams }: { searchParams: Promise
 
       {total === 0 ? (
         <div className="empty">
-          Nothing found. Try broader words (search also understands German, French, Spanish, Italian and Portuguese
-          terms), or kick off a crawl: <code>npm run crawl -- --countries=DE --max=200</code>.
+          We couldn’t find anything for that search. Try broader words — the search also understands German,
+          French, Spanish, Italian and Portuguese terms — or check back soon while more products are added.
         </div>
       ) : view === "cards" ? (
         <div className="grid">

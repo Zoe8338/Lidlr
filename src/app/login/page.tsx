@@ -1,32 +1,53 @@
 import Link from "next/link";
 import { requestLogin } from "@/app/actions";
-import { emailConfigured } from "@/lib/mail";
 
 export const metadata = { title: "Sign in — Lidlr" };
 
-export default function LoginPage() {
+const ERRORS: Record<string, string> = {
+  email: "Please enter a valid email address.",
+  rate: "You’ve requested codes too many times. Please wait a little before trying again.",
+  send:
+    "We couldn’t send your sign-in email right now. Please try again later. If the problem continues, contact us — see the privacy policy for how to reach us.",
+};
+
+export default async function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ error?: string; next?: string }>;
+}) {
+  const sp = await searchParams;
+  const next = sp.next && sp.next.startsWith("/") && !sp.next.startsWith("//") ? sp.next : "";
+  const error = sp.error ? ERRORS[sp.error] : undefined;
+
   return (
     <div style={{ maxWidth: 460, margin: "40px auto" }}>
-      <h1>Sign in</h1>
-      <p className="notice">
-        No passwords, no registration. Enter your email, we&apos;ll send you a one-time 6-digit code, and you&apos;re
-        in. Your email is stored so we can send tracking notifications — nothing else, and your password never is,
-        because there isn&apos;t one.
+      <h1>Sign in to Lidlr</h1>
+      <p style={{ color: "var(--muted)", lineHeight: 1.6 }}>
+        Enter your email address and we’ll send you a one-time sign-in code. You can use the code to access your
+        saved products and notification settings. We use your email to provide these features and send the alerts
+        you choose.
       </p>
 
-      <form action={requestLogin} className="inline" style={{ display: "grid", gap: 10, maxWidth: 420 }}>
-        <input name="email" type="email" required placeholder="you@example.com" />
-        <button type="submit">Email me a login code</button>
-      </form>
-
-      {!emailConfigured() ? (
-        <p className="notice" style={{ marginTop: 16 }}>
-          <strong>Server note:</strong> no email provider is configured (SMTP or Resend), so login codes are delivered
-          in-place on the next screen instead of by email. This works for local testing but is not private — set{" "}
-          <code>SMTP_HOST</code> or <code>RESEND_API_KEY</code> for real use. Already have a code?{" "}
-          <Link href="/login/verify">Enter it here</Link>.
+      {error ? (
+        <p className="notice" role="alert">
+          {error}
         </p>
       ) : null}
+
+      <form action={requestLogin} className="inline" style={{ display: "grid", gap: 10, maxWidth: 420 }}>
+        <input type="hidden" name="next" value={next} />
+        <label style={{ display: "grid", gap: 6 }}>
+          <span style={{ color: "var(--muted)", fontSize: 13 }}>Email address</span>
+          <input name="email" type="email" required maxLength={254} placeholder="you@example.com" />
+        </label>
+        <button type="submit">Send me a sign-in code</button>
+      </form>
+
+      <p style={{ color: "var(--muted)", fontSize: 13, marginTop: 16 }}>
+        By signing in, you agree to our <Link href="/terms">Terms of Use</Link>. Read our{" "}
+        <Link href="/privacy">Privacy Policy</Link> to learn how we use your information. You don’t need to create
+        or remember a password.
+      </p>
     </div>
   );
 }

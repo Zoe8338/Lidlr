@@ -364,11 +364,11 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
         <div className="empty">
           {week === "this" ? (
             <>
-              No deals captured since {thisWeekStart} — the crawler updates during the week.{" "}
+              No deals captured since {fmtDate(thisWeekStart)} — product information updates during the week.{" "}
               <Link href={qs({ week: "all" })}>Show all current deals</Link>.
             </>
           ) : (
-            "No offers found — run the leaflet step of the crawler, then re-check."
+            "No offers found yet — please check back soon."
           )}
         </div>
       ) : week !== "next" && view === "cards" ? (

@@ -120,7 +120,7 @@ export function PriceChart({
   const [mode, setMode] = useState<"eur" | "local">("eur");
   const usable = series.filter((s) => s.points.length >= 1);
   if (!usable.length) {
-    return <div className="empty">Not enough price history yet — snapshots collect as the crawler re-runs.</div>;
+    return <div className="empty">Not enough price history yet — prices are collected as Lidlr checks products regularly.</div>;
   }
   const currencies = [...new Set(usable.map((s) => s.currency))];
   const groups =
@@ -143,8 +143,9 @@ export function PriceChart({
       ))}
       {mode === "eur" ? (
         <p style={{ color: "var(--muted)", fontSize: 12, margin: "4px 0 0" }}>
-          Lines are converted to EUR using the ECB reference rate stored on each crawl; older snapshots without a
-          stored rate fall back to today’s rate. Switch to “Local” to see each country in its own currency.
+          Lines are converted to EUR using the European Central Bank reference rate stored with each price check;
+          older records without a stored rate fall back to today’s rate. Switch to “Local” to see each country in
+          its own currency.
         </p>
       ) : null}
     </div>

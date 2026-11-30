@@ -153,7 +153,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
               </div>
             ) : (
               <p style={{ flex: 2, minWidth: 260, margin: 0, color: "var(--muted)" }}>
-                No description captured yet — it is fetched with the next manual pass.
+                No description available yet.
               </p>
             )}
             {specs.length ? (
@@ -191,7 +191,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
             {product.listings.length === 0 ? (
               <tr>
                 <td colSpan={8} className="empty">
-                  No listings captured in the last crawl.
+                  No price information for this product yet — please check back later, or try another product.
                 </td>
               </tr>
             ) : (
@@ -222,7 +222,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
                       : ""}
                   </td>
                   {/* English text when translated, local-language fallback otherwise */}
-                  <td>{l.stockOk ? (l.stockTextEn ?? l.stockText ?? "in stock") : (l.stockTextEn ?? l.stockText) || "out of stock"}</td>
+                  <td>{l.stockOk ? (l.stockTextEn ?? l.stockText ?? "Available online") : (l.stockTextEn ?? l.stockText) || "Out of stock online"}</td>
                   <td>{l.promoEn ?? (l.promo || "")}</td>
                   <td>{l.priceUpdatedAt ? fmtDate(l.priceUpdatedAt) : ""}</td>
                   <td>
@@ -238,6 +238,10 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
           </tbody>
         </table>
       </div>
+      <p style={{ color: "var(--muted)", fontSize: 12, marginTop: 8 }}>
+        Lidlr checks Lidl’s online shops. Availability may be delayed and does not confirm stock on a local store
+        shelf.
+      </p>
 
       <h2 className="section">Price history by country</h2>
       <PriceChart series={chartSeries} fx={fx} />
@@ -257,7 +261,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
                   <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
                     {m.stored ? (
                       <a href={`/api/manuals/${m.id}`} target="_blank" rel="noreferrer">
-                        Archived copy
+                        View archived manual (PDF)
                       </a>
                     ) : null}
                     {" "}
@@ -271,7 +275,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
             </table>
           </div>
           <p style={{ color: "var(--muted)", fontSize: 12 }}>
-            &ldquo;Archived copy&rdquo; is stored on this server and stays up even if Lidl removes the original.
+            The archived copy is stored on this server and stays available even if Lidl removes the original.
           </p>
         </>
       ) : null}

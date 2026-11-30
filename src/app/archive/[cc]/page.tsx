@@ -175,7 +175,7 @@ export default async function CountryArchivePage({
                           href={`/api/leaflets/${lf.id}/pdf?v=${(lf.sha256 ?? lf.archivedAt?.toISOString() ?? lf.fetchedAt.toISOString()).slice(0, 12)}`}
                           target="_blank"
                         >
-                          Archived PDF
+                          View archived leaflet (PDF)
                         </Link>
                       ) : (
                         <span className="badge out">cover only</span>
