@@ -2,7 +2,6 @@ import Link from "next/link";
 import { prisma } from "@/lib/db";
 import { BRANDS, COUNTRIES } from "@/lib/lidl/catalog";
 import { ProductCard } from "@/components/ProductCard";
-import { fmtDate, fmtDateTime } from "@/lib/format";
 import { productImageSrcs } from "@/lib/images";
 
 export const dynamic = "force-dynamic";
@@ -30,10 +29,11 @@ export default async function Home() {
           Lidl prices across Europe — <span style={{ color: "var(--yellow)" }}>tracked.</span>
         </h1>
         <p>
-          Lidlr crawls Lidl&apos;s online shops every week for the brands you care about: Parkside &amp; Parkside
+          Lidlr checks Lidl&apos;s online shops regularly for the brands you care about: Parkside &amp; Parkside
           Performance, Esmara &amp; Esmara Men, Crivit, Livery/Livergy, Cien, SilverCrest (Personal Care and Kitchen
           Tools), Dentalux and all things Livarno. Compare per-country prices, browse current promotions and new
-          arrivals, and get notified when a tracked product gets cheaper, comes back in stock, or goes on sale.
+          arrivals, and get notified when a tracked product gets cheaper, becomes available online again, or goes
+          on sale.
         </p>
       </div>
 
@@ -48,7 +48,7 @@ export default async function Home() {
         </div>
         <div className="stat">
           <div className="num">{activeCountries}</div>
-          <div className="lbl">EU shops crawled</div>
+          <div className="lbl">EU shops covered</div>
         </div>
         <div className="stat">
           <div className="num">{BRANDS.length}</div>
@@ -70,7 +70,7 @@ export default async function Home() {
 
       <h2 className="section">Latest deals</h2>
       {deals.length === 0 ? (
-        <div className="empty">No deals captured yet — run the crawler.</div>
+        <div className="empty">No deals captured yet — please check back soon.</div>
       ) : (
         <div className="grid">
           {deals.map((l) => (
@@ -81,7 +81,7 @@ export default async function Home() {
 
       <h2 className="section">Newly discovered</h2>
       {fresh.length === 0 ? (
-        <div className="empty">Nothing crawled yet — start with POST /api/crawl or <code>npm run crawl</code>.</div>
+        <div className="empty">No product information yet — please check back soon.</div>
       ) : (
         <div className="grid">
           {fresh.map((p) => {
@@ -93,7 +93,7 @@ export default async function Home() {
 
       <p className="notice" style={{ marginTop: 30 }}>
         {lastRun
-          ? `Crawl in progress (${fmtDateTime(lastRun.startedAt)}).`
+          ? "Product information is being updated. Some prices or availability may change while the update is running."
           : "Create a free account and track products — we'll email or WhatsApp you on price drops, restocks and sales."}
       </p>
     </div>

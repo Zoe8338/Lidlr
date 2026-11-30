@@ -153,7 +153,7 @@ export function TrackDialog({
                   <legend>Notify via</legend>
                   <label className="check">
                     <input type="checkbox" name="notifyEmail" defaultChecked={existing.notifyEmail} /> Email
-                    {emailReady ? "" : " (no mail provider configured)"}
+                    {emailReady ? "" : " (unavailable right now)"}
                   </label>
                   <label className="check">
                     <input
@@ -216,7 +216,7 @@ export function TrackDialog({
                   <legend>Notify via</legend>
                   <label className="check">
                     <input type="checkbox" name="notifyEmail" defaultChecked /> Email
-                    {emailReady ? "" : " (no mail provider configured)"}
+                    {emailReady ? "" : " (unavailable right now)"}
                   </label>
                   <label className="check">
                     <input type="checkbox" name="notifyWhatsapp" disabled={!whatsappReady} /> WhatsApp
@@ -224,8 +224,8 @@ export function TrackDialog({
                   </label>
                 </fieldset>
                 <p className="modal-hint">
-                  You&apos;ll get an alert on a price drop, when it goes on offer, comes back in stock, or appears in a
-                  country&apos;s leaflet.
+                  You&apos;ll get an alert on a price drop, when it goes on offer, becomes available online again, or
+                  appears in a country&apos;s leaflet.
                 </p>
                 {error ? <p className="form-error">{error}</p> : null}
                 <div className="modal-actions">

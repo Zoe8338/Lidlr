@@ -67,7 +67,7 @@ export async function sendMail(to: string, subject: string, text: string, html?:
 
 export async function sendLoginCode(to: string, code: string): Promise<boolean> {
   if (!emailConfigured()) {
-    console.warn(`[mail] no email provider configured - login code for ${to} shown in UI (dev fallback).`);
+    console.warn("[mail] no email provider configured; sign-in email not sent.");
     return false;
   }
   const subject = `Lidlr login code: ${code}`;

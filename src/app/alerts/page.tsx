@@ -1,9 +1,9 @@
 import Link from "next/link";
 import { prisma } from "@/lib/db";
 import { currentUser } from "@/lib/auth";
-import { emailConfigured } from "@/lib/mail";
-import { toggleTrack, saveTarget, saveNotifSettings, deleteAccount } from "@/app/actions";
+import { toggleTrack, saveTarget, saveNotifSettings } from "@/app/actions";
 import { ProductCard } from "@/components/ProductCard";
+import { DeleteAccountButton } from "@/components/DeleteAccountButton";
 import { fmtDate, fmtDateTime } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
@@ -16,9 +16,9 @@ export default async function TrackingPage() {
       <div>
         <h1 style={{ margin: "24px 0 8px" }}>Tracking</h1>
         <p className="notice">
-          Tracking is ParkPrice-style: track any product with one click and get notified by email or WhatsApp when
-          its price drops, it comes back in stock, or it goes on sale. <Link href="/login">Sign in with your
-          email</Link> — we send you a one-time code, no password is ever stored.
+          Save any product with one click and get notified by email or WhatsApp when its price drops, it becomes
+          available online again, or it goes on sale. <Link href="/login">Sign in with your email</Link> — we’ll
+          send you a one-time code; you don’t need to create or remember a password.
         </p>
       </div>
     );
@@ -59,11 +59,11 @@ export default async function TrackingPage() {
     <div>
       <h1 style={{ margin: "24px 0 4px" }}>My tracking</h1>
       <p className="notice">
-        You get a {emailConfigured() ? "email" : "notification"} whenever a tracked product{" "}
-        <strong>drops in price</strong>, <strong>comes back in stock</strong>, or <strong>goes on sale</strong>{" "}
-        in any crawled country — ParkPrice-style. Optionally set a <strong>target price</strong> per product and
+        You&apos;ll be notified whenever a tracked product{" "}
+        <strong>drops in price</strong>, <strong>becomes available online again</strong>, or <strong>goes on
+        sale</strong> in any country Lidlr covers. Optionally set a <strong>target price</strong> per product and
         you&apos;ll only hear about it when the price falls to that level. Track more products from any{" "}
-        <Link href="/products">product page</Link>.
+        <Link href="/products">product page</Link>. You can change these settings or stop alerts at any time.
       </p>
 
       <h2 className="section">Tracked products ({tracked.length})</h2>
@@ -116,7 +116,7 @@ export default async function TrackingPage() {
 
       <h2 className="section">Notifications</h2>
       {notifications.length === 0 ? (
-        <div className="empty">No notifications yet — this feed fills as crawls spot changes on tracked products.</div>
+        <div className="empty">No notifications yet — we’ll add one here when we spot a change in a product you follow.</div>
       ) : (
         <table className="prices">
           <thead>
@@ -157,11 +157,12 @@ export default async function TrackingPage() {
           </label>
 
           <div>
-            <strong>WhatsApp</strong> (free via{" "}
+            <strong>WhatsApp</strong> (optional; free via{" "}
             <a href="https://www.callmebot.com/blog/free-api-for-whatsapp-messages/" target="_blank" rel="noreferrer">
               CallMeBot
             </a>
-            ) — message their bot once to get your personal key, then paste it here.
+            ) — to get alerts on WhatsApp, message their bot once to get your personal setup key, then paste it
+            here. The key is used only to send your own notifications and is never shown to other users.
           </div>
           <label>
             <div style={{ color: "var(--muted)", fontSize: 13, marginBottom: 4 }}>
@@ -171,7 +172,7 @@ export default async function TrackingPage() {
           </label>
           <label>
             <div style={{ color: "var(--muted)", fontSize: 13, marginBottom: 4 }}>
-              CallMeBot API key
+              WhatsApp notification setup key
             </div>
             <input
               name="whatsappKey"
@@ -194,8 +195,8 @@ export default async function TrackingPage() {
             <button type="submit">Save settings</button>
           </div>
           <div style={{ color: "var(--muted)", fontSize: 12.5 }}>
-            Email is delivered via Resend and WhatsApp via CallMeBot. The WhatsApp key is stored only to send your
-            own notifications.
+            The WhatsApp setup key is stored only to send your own notifications. You can turn WhatsApp off or
+            clear the key at any time; email alerts keep working on their own.
           </div>
         </form>
       </div>
@@ -205,11 +206,7 @@ export default async function TrackingPage() {
         <div style={{ marginBottom: 12 }}>
           Signed in as <strong>{user.email}</strong> — since {fmtDate(user.createdAt)}.
         </div>
-        <form action={deleteAccount}>
-          <button className="button danger" type="submit">
-            Delete account &amp; all my data
-          </button>
-        </form>
+        <DeleteAccountButton />
       </div>
     </div>
   );

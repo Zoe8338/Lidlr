@@ -1,10 +1,9 @@
 import type { Metadata, Viewport } from "next";
 import Link from "next/link";
-import { currentUser, getTheme } from "@/lib/auth";
+import { currentUser } from "@/lib/auth";
 import { isAdminEmail } from "@/lib/admin";
 import { logout } from "@/app/actions";
 import { ThemeToggle } from "@/components/ThemeToggle";
-import { CookieBanner } from "@/components/CookieBanner";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -45,10 +44,15 @@ export const viewport: Viewport = {
   ],
 };
 
+const THEME_SCRIPT = `(function(){try{var t=localStorage.getItem("lidlr_theme");if(t!=="light"&&t!=="dark"){t=window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.dataset.theme=t;}catch(e){}})()`;
+
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
-  const [user, theme] = await Promise.all([currentUser(), getTheme()]);
+  const user = await currentUser();
   return (
-    <html lang="en" data-theme={theme}>
+    <html lang="en" data-theme="light">
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
+      </head>
       <body>
         <header className="site">
           <div className="container inner">
@@ -102,11 +106,11 @@ export default async function RootLayout({ children }: { children: React.ReactNo
             <Link href="/terms">Terms</Link>
           </div>
           <p>
-            Lidlr is an independent tracker and is not affiliated with Lidl. Data is crawled from Lidl&apos;s public
-            online shops; in-store availability is based on the online shop indicators.
+            Lidlr is an independent tracker and is not affiliated with Lidl. Prices and availability come from
+            Lidl’s public online shops, may be delayed and do not confirm availability on your local store’s
+            shelves.
           </p>
         </footer>
-        <CookieBanner />
       </body>
     </html>
   );

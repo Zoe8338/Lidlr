@@ -1,27 +1,28 @@
 import Link from "next/link";
-import { cookies } from "next/headers";
 import { confirmLogin, requestLogin } from "@/app/actions";
 
 export const metadata = { title: "Enter code — Lidlr" };
 
-export default async function VerifyPage({ searchParams }: { searchParams: Promise<{ email?: string; next?: string }> }) {
+export default async function VerifyPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ email?: string; next?: string; error?: string }>;
+}) {
   const sp = await searchParams;
   const email = sp.email ?? "";
   const next = sp.next && sp.next.startsWith("/") && !sp.next.startsWith("//") ? sp.next : "";
-  const jar = await cookies();
-  const devcode = jar.get("lidlr_devcode")?.value;
+  const invalid = sp.error === "invalid";
 
   return (
     <div style={{ maxWidth: 460, margin: "40px auto" }}>
       <h1>Enter your code</h1>
       <p style={{ color: "var(--muted)" }}>
-        We {devcode ? "generated" : "emailed"} a 6-digit code{email ? ` for ${email}` : ""}. It is valid for 15
-        minutes.
+        We emailed a 6-digit code{email ? ` for ${email}` : ""}. It is valid for 15 minutes.
       </p>
 
-      {devcode ? (
-        <p className="notice">
-          <strong>Dev fallback</strong> (email not configured): your code is <code style={{ fontSize: 22 }}>{devcode}</code>
+      {invalid ? (
+        <p className="notice" role="alert">
+          That code has expired or isn’t correct. Request a new code and try again.
         </p>
       ) : null}
 
@@ -41,7 +42,7 @@ export default async function VerifyPage({ searchParams }: { searchParams: Promi
       </form>
 
       <div style={{ marginTop: 16, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-        <span>Didn&apos;t get it?</span>
+        <span>Didn’t get it?</span>
         <form action={requestLogin} style={{ display: "inline" }}>
           <input type="hidden" name="email" value={email} />
           <input type="hidden" name="next" value={next} />

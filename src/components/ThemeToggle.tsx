@@ -2,9 +2,13 @@
 
 import { useEffect, useState } from "react";
 
-export function setThemeCookie(theme: "light" | "dark") {
+export function setStoredTheme(theme: "light" | "dark") {
   document.documentElement.dataset.theme = theme;
-  document.cookie = `lidlr_theme=${theme}; path=/; max-age=31536000; samesite=lax`;
+  try {
+    localStorage.setItem("lidlr_theme", theme);
+  } catch {
+    // storage unavailable (private mode etc.) — theme still applies for this visit
+  }
 }
 
 export function ThemeToggle() {
@@ -18,7 +22,7 @@ export function ThemeToggle() {
   const toggle = () => {
     const next = theme === "dark" ? "light" : "dark";
     setTheme(next);
-    setThemeCookie(next);
+    setStoredTheme(next);
   };
 
   return (

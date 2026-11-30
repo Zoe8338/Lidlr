@@ -45,6 +45,7 @@ export function generateCode(): string {
 export async function issueLoginCode(email: string): Promise<string> {
   const user = await prisma.user.upsert({ where: { email }, update: {}, create: { email } });
   await prisma.loginToken.deleteMany({ where: { userId: user.id, usedAt: null } });
+  await prisma.loginToken.deleteMany({ where: { expiresAt: { lt: new Date() } } });
   const code = generateCode();
   await prisma.loginToken.create({
     data: { userId: user.id, codeHash: hashCode(code), expiresAt: new Date(Date.now() + CODE_TTL_MS) },
@@ -78,7 +79,10 @@ export async function startSession(userId: number) {
 }
 
 export async function endSession() {
-  (await cookies()).delete(COOKIE);
+  const jar = await cookies();
+  jar.delete(COOKIE);
+  jar.delete("lidlr_consent");
+  jar.delete("lidlr_theme");
 }
 
 export function parseSessionToken(token: string | undefined): number | null {
@@ -97,9 +101,4 @@ export async function currentUser() {
   const id = parseSessionToken(jar.get(COOKIE)?.value);
   if (!id) return null;
   return prisma.user.findUnique({ where: { id } });
-}
-
-export async function getTheme(): Promise<"light" | "dark"> {
-  const jar = await cookies();
-  return jar.get("lidlr_theme")?.value === "dark" ? "dark" : "light";
 }

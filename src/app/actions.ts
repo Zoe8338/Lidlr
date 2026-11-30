@@ -2,12 +2,34 @@
 
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
-import { cookies } from "next/headers";
+import { headers, cookies } from "next/headers";
 import { prisma } from "@/lib/db";
 import { currentUser, endSession, issueLoginCode, startSession, verifyLoginCode } from "@/lib/auth";
 import { sendLoginCode } from "@/lib/mail";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_PER_EMAIL = 5;
+const LOGIN_MAX_PER_IP = 20;
+const loginAttempts = new Map<string, number[]>();
+
+function loginRateLimited(key: string, max: number): boolean {
+  const now = Date.now();
+  const recent = (loginAttempts.get(key) ?? []).filter((t) => now - t < LOGIN_WINDOW_MS);
+  recent.push(now);
+  loginAttempts.set(key, recent);
+  if (loginAttempts.size > 5000) {
+    for (const [k, v] of loginAttempts) {
+      if (!v.some((t) => now - t < LOGIN_WINDOW_MS)) loginAttempts.delete(k);
+    }
+  }
+  return recent.length > max;
+}
+
+async function clientIp(): Promise<string> {
+  return (await headers()).get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+}
 
 function safeNext(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -16,14 +38,18 @@ function safeNext(raw: string | null | undefined): string | null {
 
 export async function requestLogin(formData: FormData) {
   const email = String(formData.get("email") || "").trim().toLowerCase();
-  if (!EMAIL_RE.test(email)) throw new Error("Valid email required");
+  const next = safeNext(String(formData.get("next") || ""));
+  if (!EMAIL_RE.test(email) || email.length > 254) {
+    redirect(`/login?error=email${next ? `&next=${encodeURIComponent(next)}` : ""}`);
+  }
+  if (loginRateLimited(`email:${email}`, LOGIN_MAX_PER_EMAIL) || loginRateLimited(`ip:${await clientIp()}`, LOGIN_MAX_PER_IP)) {
+    redirect(`/login?error=rate${next ? `&next=${encodeURIComponent(next)}` : ""}`);
+  }
   const code = await issueLoginCode(email);
   const sent = await sendLoginCode(email, code);
   if (!sent) {
-    const jar = await cookies();
-    jar.set("lidlr_devcode", code, { httpOnly: true, sameSite: "lax", maxAge: 900, path: "/" });
+    redirect(`/login?error=send${next ? `&next=${encodeURIComponent(next)}` : ""}`);
   }
-  const next = safeNext(String(formData.get("next") || ""));
   redirect(
     `/login/verify?email=${encodeURIComponent(email)}${next ? `&next=${encodeURIComponent(next)}` : ""}`,
   );
@@ -33,11 +59,15 @@ export async function confirmLogin(formData: FormData) {
   const email = String(formData.get("email") || "").trim().toLowerCase();
   const code = String(formData.get("code") || "");
   const next = safeNext(String(formData.get("next") || ""));
-  if (!EMAIL_RE.test(email) || !code) throw new Error("Email and code required");
+  if (!EMAIL_RE.test(email) || !code) {
+    redirect(`/login/verify?email=${encodeURIComponent(email)}&error=invalid`);
+  }
   const userId = await verifyLoginCode(email, code);
-  if (!userId) throw new Error("Invalid or expired code — request a new one");
-  const jar = await cookies();
-  jar.delete("lidlr_devcode");
+  if (!userId) {
+    redirect(
+      `/login/verify?email=${encodeURIComponent(email)}&error=invalid${next ? `&next=${encodeURIComponent(next)}` : ""}`,
+    );
+  }
   await startSession(userId);
   redirect(next ?? "/alerts");
 }
@@ -155,15 +185,4 @@ export async function fetchLeafletsAction() {
   const { fetchLeaflets } = await import("@/lib/leaflets");
   await fetchLeaflets();
   revalidatePath("/archive");
-}
-
-export async function dismissCookies(formData: FormData) {
-  const choice = String(formData.get("choice") || "all");
-  const jar = await cookies();
-  jar.set("lidlr_consent", choice === "essential" ? "essential" : "all", {
-    sameSite: "lax",
-    maxAge: 365 * 24 * 3600,
-    path: "/",
-  });
-  revalidatePath("/");
 }

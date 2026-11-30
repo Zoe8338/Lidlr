@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { prisma } from "@/lib/db";
 import { COUNTRIES } from "@/lib/lidl/catalog";
+import { currentAdmin } from "@/lib/admin";
 import { fetchLeafletsAction } from "@/app/actions";
 import { countryFlag, fmtDate } from "@/lib/format";
 
@@ -9,11 +10,14 @@ export const dynamic = "force-dynamic";
 export const metadata = { title: "Archive — Lidlr" };
 
 export default async function ArchivePage() {
-  const grouped = await prisma.leaflet.groupBy({
-    by: ["countryCode"],
-    _count: { _all: true },
-    _max: { validFrom: true },
-  });
+  const [grouped, admin] = await Promise.all([
+    prisma.leaflet.groupBy({
+      by: ["countryCode"],
+      _count: { _all: true },
+      _max: { validFrom: true },
+    }),
+    currentAdmin(),
+  ]);
   const stats = new Map(grouped.map((g) => [g.countryCode, g]));
   const countries = COUNTRIES.filter((c) => c.enabled && stats.has(c.code)).sort((a, b) =>
     a.name.localeCompare(b.name),
@@ -23,23 +27,22 @@ export default async function ArchivePage() {
     <div>
       <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap", margin: "24px 0 4px" }}>
         <h1 style={{ margin: 0 }}>Leaflet archive</h1>
-        <form action={fetchLeafletsAction}>
-          <button className="button ghost" type="submit">
-            Fetch latest leaflets
-          </button>
-        </form>
+        {admin ? (
+          <form action={fetchLeafletsAction}>
+            <button className="button ghost" type="submit">
+              Fetch latest leaflets
+            </button>
+          </form>
+        ) : null}
       </div>
       <p className="notice">
-        Every week&apos;s national leaflet (&ldquo;folder / prospectus / folleto&rdquo;) for each crawled country is
-        snapshotted here: the cover, validity dates and a full PDF copy stored on this server, so old deals stay
-        readable even after Lidl removes them from their site.
+        Every week&apos;s national leaflet (&ldquo;folder / prospectus / folleto&rdquo;) for each country Lidlr
+        covers is archived here: the cover, validity dates and a full PDF copy stored on this server, so old deals
+        stay readable even after Lidl removes them from their site.
       </p>
 
       {countries.length === 0 ? (
-        <div className="empty">
-          Nothing archived yet — hit &ldquo;Fetch latest leaflets&rdquo; or run{" "}
-          <code>npm run leaflets -- --countries=PT,DE</code>.
-        </div>
+        <div className="empty">No leaflets archived yet — please check back soon.</div>
       ) : null}
 
       <div className="grid">
