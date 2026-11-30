@@ -149,9 +149,11 @@ description and short highlight/spec lines (e.g. "Gewicht: 2 kg"):
 ## Passwordless accounts & tracking
 
 - Users sign in at `/login` with just their **email**: they receive a one-time
-  6-digit code (valid 15 minutes, delivered via your own SMTP or Resend). **No credentials are
+  8-digit code (valid 10 minutes, max 5 attempts, delivered via your own SMTP or Resend). **No credentials are
   stored server-side** — login codes are kept only as an HMAC hash and are
-  deleted after use, and sessions are HMAC-signed httpOnly cookies (30 days).
+  deleted after use, and sessions are revocable database-backed sessions
+  (random 256-bit token in an httpOnly cookie, only its SHA-256 hash stored,
+  24h idle / 7-day absolute expiry, revoked on logout).
 - Signed-in users **track products** from any product page with one click.
   Tracking is ParkPrice-style: it watches for **price drops**, **restocks**
   (online-shop availability going back to true) and **new promotions**, and
@@ -280,7 +282,11 @@ keyed `IAN-<ian>` (English title, image, manuals), which later surface as
 
 Optional env vars (put them in a `.env` next to `docker-compose.yml`, plain
 shell file format): `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM`, `RESEND_API_KEY`, `SITE_URL`,
-`CRAWL_SECRET`, `SCHEDULER_DISABLED`, `ADMIN_EMAILS`.
+`CRAWL_SECRET`, `SCHEDULER_DISABLED`, `ADMIN_EMAILS`, `TRUST_PROXY` (set to `1`
+only behind a reverse proxy that overwrites `X-Forwarded-For`),
+`EXTRA_PDF_HOSTS` (comma-separated extra hostnames the PDF downloader may
+fetch from), `ENABLE_HSTS` (send HSTS once HTTPS is fully deployed),
+`SESSION_IDLE_HOURS` (24) and `SESSION_ABS_DAYS` (7).
 
 ### Admin dashboard
 
@@ -348,7 +354,7 @@ the `ADMIN_EMAILS` allowlist — nothing is stored in the database or in the
 cookie, so a stolen/normal user session never grants admin rights. With the
 allowlist empty (default) `/admin` returns 404 to everyone, including signed-in
 users, and the "Fetch latest leaflets" button on the Archive page is hidden.
-Sign-in itself stays passwordless: a 6-digit code is emailed to the address,
+Sign-in itself stays passwordless: an 8-digit code is emailed to the address,
 so possessing the mailbox is what proves identity — the same trust model as
 the rest of the app, with no extra password to leak.
 
@@ -392,7 +398,8 @@ curl -X POST http://localhost:3000/api/crawl \
   -d '{"countries":["ES"],"brands":["cien"],"maxItemsPerBrand":300}'
 ```
 
-(Protect with `CRAWL_SECRET` in `.env`; without it, the endpoint is open.)
+(Protect with `CRAWL_SECRET` in `.env` (min 16 chars); without it, the
+endpoint **refuses to run** — ingestion is fail-closed.)
 
 ## Pages
 

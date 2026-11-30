@@ -17,6 +17,7 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
       "content-type": "application/pdf",
       "content-disposition": `inline; filename="${safeName}.pdf"`,
       "cache-control": "public, max-age=86400",
+      "x-content-type-options": "nosniff",
     },
   });
 }

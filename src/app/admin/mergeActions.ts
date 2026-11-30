@@ -1,14 +1,12 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { currentAdmin } from "@/lib/admin";
+import { guardAdmin } from "@/lib/admin";
 import { mergeProducts } from "@/lib/merge";
 import { setFlash } from "./flash";
 
 async function guard() {
-  const admin = await currentAdmin();
-  if (!admin) throw new Error("Forbidden — admin sign-in required");
-  return admin;
+  return guardAdmin();
 }
 
 /**

@@ -9,13 +9,13 @@ export default async function VerifyPage({ searchParams }: { searchParams: Promi
   const email = sp.email ?? "";
   const next = sp.next && sp.next.startsWith("/") && !sp.next.startsWith("//") ? sp.next : "";
   const jar = await cookies();
-  const devcode = jar.get("lidlr_devcode")?.value;
+  const devcode = process.env.NODE_ENV !== "production" ? jar.get("lidlr_devcode")?.value : undefined;
 
   return (
     <div style={{ maxWidth: 460, margin: "40px auto" }}>
       <h1>Enter your code</h1>
       <p style={{ color: "var(--muted)" }}>
-        We {devcode ? "generated" : "emailed"} a 6-digit code{email ? ` for ${email}` : ""}. It is valid for 15
+        We {devcode ? "generated" : "emailed"} an 8-digit code{email ? ` for ${email}` : ""}. It is valid for 10
         minutes.
       </p>
 
@@ -33,8 +33,8 @@ export default async function VerifyPage({ searchParams }: { searchParams: Promi
           required
           inputMode="numeric"
           pattern="[0-9]*"
-          maxLength={6}
-          placeholder="6-digit code"
+          maxLength={8}
+          placeholder="8-digit code"
           style={{ letterSpacing: 6, fontSize: 20 }}
         />
         <button type="submit">Sign in</button>

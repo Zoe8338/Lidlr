@@ -105,19 +105,39 @@ model User {
   trackings      Tracking[]
   notifications  Notification[]
   loginTokens    LoginToken[]
+  sessions       Session[]
 }
 
-// One-time login codes; only a sha256 hash of the code is stored.
+// One-time login codes; only an HMAC-SHA256 of the code is stored, never the
+// plaintext. `attempts` enforces the per-challenge guess limit.
 model LoginToken {
   id        Int       @id @default(autoincrement())
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   userId    Int
-  codeHash  String    @unique
+  codeHash  String
+  attempts  Int       @default(0)
   expiresAt DateTime
   usedAt    DateTime?
   createdAt DateTime  @default(now())
 
   @@index([userId, expiresAt])
+  @@index([codeHash])
+}
+
+// Revocable server-side sessions: the cookie carries a random 256-bit opaque
+// token, only its SHA-256 hash is stored. Logout revokes the row; expiry is
+// absolute (expiresAt) plus idle (lastSeenAt checked in code).
+model Session {
+  id         Int       @id @default(autoincrement())
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId     Int
+  tokenHash  String    @unique
+  createdAt  DateTime  @default(now())
+  lastSeenAt DateTime  @default(now())
+  expiresAt  DateTime
+  revokedAt  DateTime?
+
+  @@index([userId])
 }
 
 model Tracking {

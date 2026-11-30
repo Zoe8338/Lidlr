@@ -20,6 +20,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       "content-type": "application/pdf",
       "content-disposition": `inline; filename="lidlr-${leaflet.countryCode}-${leaflet.flyerId}.pdf"`,
       "cache-control": "public, max-age=86400",
+      "x-content-type-options": "nosniff",
     },
   });
 }

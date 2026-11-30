@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { runCrawl, evaluateTrackings } from "@/lib/lidl/crawler";
 import { deliverPendingNotifications } from "@/lib/notify";
@@ -6,8 +7,19 @@ import { fetchManuals } from "@/lib/manuals";
 
 const SECRET = process.env.CRAWL_SECRET;
 
+// Fail closed: machine-to-machine ingestion is disabled unless a strong
+// CRAWL_SECRET is configured. Never run jobs on unauthenticated requests.
+function authorized(req: NextRequest): boolean {
+  if (!SECRET || SECRET.length < 16) return false;
+  const given = req.headers.get("x-crawl-secret");
+  if (!given) return false;
+  const a = createHash("sha256").update(SECRET).digest();
+  const b = createHash("sha256").update(given).digest();
+  return timingSafeEqual(a, b);
+}
+
 export async function POST(req: NextRequest) {
-  if (SECRET && req.headers.get("x-crawl-secret") !== SECRET) {
+  if (!authorized(req)) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
   let body: {

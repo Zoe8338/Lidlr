@@ -3,6 +3,7 @@ import fs from "node:fs";
 import https from "node:https";
 import path from "node:path";
 import { prisma } from "./db.ts";
+import { IMAGE_HOST_SUFFIXES, safeFetch } from "./net.ts";
 import { parseDetails } from "./lidl/details.ts";
 import { translateText, translateTitles, translationEnabled } from "./translate.ts";
 
@@ -171,9 +172,13 @@ function dataDir(): string {
 
 async function storeManualPdf(erp: string, url: string): Promise<{ stored: boolean; sha256: string | null; sizeBytes: number | null }> {
   try {
-    const r = await fetch(url, { headers: { "user-agent": USER_AGENT } });
-    if (!r.ok) return { stored: false, sha256: null, sizeBytes: null };
-    const buf = Buffer.from(await r.arrayBuffer());
+    const r = await safeFetch(url, {
+      headers: { "user-agent": USER_AGENT },
+      timeoutMs: 60_000,
+      maxBytes: MAX_PDF_MB * 1024 * 1024,
+      hostSuffixes: [...IMAGE_HOST_SUFFIXES, "manuals.sit-connect.com"],
+    });
+    const buf = r.body;
     if (buf.subarray(0, 5).toString() !== "%PDF-") return { stored: false, sha256: null, sizeBytes: buf.length };
     if (buf.length > MAX_PDF_MB * 1024 * 1024) return { stored: false, sha256: null, sizeBytes: buf.length };
     const sha = createHash("sha256").update(buf).digest("hex");

@@ -9,7 +9,7 @@ export default function LoginPage() {
     <div style={{ maxWidth: 460, margin: "40px auto" }}>
       <h1>Sign in</h1>
       <p className="notice">
-        No passwords, no registration. Enter your email, we&apos;ll send you a one-time 6-digit code, and you&apos;re
+        No passwords, no registration. Enter your email, we&apos;ll send you a one-time 8-digit code, and you&apos;re
         in. Your email is stored so we can send tracking notifications — nothing else, and your password never is,
         because there isn&apos;t one.
       </p>
