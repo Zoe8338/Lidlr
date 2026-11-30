@@ -224,6 +224,36 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
 }
 .target-form .button { padding: 7px 12px; font-size: 13px; }
 
+/* Back button row at the top of detail pages */
+.page-back { display: flex; align-items: center; gap: 12px; margin: 16px 0 4px; }
+.page-back .button { padding: 7px 14px; font-size: 13px; }
+.page-back a { font-size: 13.5px; }
+
+/* In-page PDF viewer (/view/pdf?url=...) */
+.pdf-viewer { display: flex; flex-direction: column; min-height: calc(100vh - 130px); }
+.pdf-bar { display: flex; align-items: center; gap: 10px; margin: 16px 0 10px; }
+.pdf-bar .button { padding: 7px 14px; font-size: 13px; }
+.pdf-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--muted);
+}
+.pdf-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 70vh;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+}
+.pdf-frame .notice { margin: 16px; }
+
 /* ---- Dark theme ---- */
 [data-theme="dark"] {
   --bg: #101318;
@@ -532,6 +562,11 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
   .pager { flex-wrap: wrap; }
   .archive-layout { gap: 12px; }
   .target-form { max-width: 100%; }
+  .page-back { margin: 12px 0 0; }
+  .track-grid { grid-template-columns: 1fr; }
+  .pdf-bar { flex-wrap: wrap; }
+  .pdf-bar .pdf-open { margin-left: auto; }
+  .pdf-frame { min-height: calc(100vh - 170px); }
 }
 @media (max-width: 400px) {
   .grid { grid-template-columns: 1fr; }

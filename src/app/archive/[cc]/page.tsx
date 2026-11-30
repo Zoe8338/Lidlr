@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { prisma } from "@/lib/db";
 import { COUNTRIES } from "@/lib/lidl/catalog";
 import { countryFlag, fmtDate } from "@/lib/format";
+import { BackButton } from "@/components/BackButton";
 
 export const dynamic = "force-dynamic";
 
@@ -110,9 +111,10 @@ export default async function CountryArchivePage({
 
   return (
     <div style={{ padding: "24px 0" }}>
-      <p style={{ margin: "0 0 6px" }}>
-        <Link href="/archive">← All countries</Link>
-      </p>
+      <div className="page-back">
+        <BackButton fallback="/archive" label="Back" />
+        <Link href="/archive">All countries</Link>
+      </div>
       <h1 style={{ margin: "0 0 6px" }}>
         {countryFlag(country.code)} {country.name} <span style={{ color: "var(--muted)", fontSize: 16 }}>· weekly leaflet archive</span>
       </h1>
@@ -172,8 +174,7 @@ export default async function CountryArchivePage({
                           // content-versioned URL: replacing/attaching the PDF in
                           // admin changes the version, so browsers immediately
                           // fetch the new document instead of a cached copy
-                          href={`/api/leaflets/${lf.id}/pdf?v=${(lf.sha256 ?? lf.archivedAt?.toISOString() ?? lf.fetchedAt.toISOString()).slice(0, 12)}`}
-                          target="_blank"
+                          href={`/view/pdf?url=${encodeURIComponent(`/api/leaflets/${lf.id}/pdf?v=${(lf.sha256 ?? lf.archivedAt?.toISOString() ?? lf.fetchedAt.toISOString()).slice(0, 12)}`)}&title=${encodeURIComponent(lf.name)}`}
                         >
                           View archived leaflet (PDF)
                         </Link>

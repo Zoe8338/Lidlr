@@ -7,6 +7,7 @@ import { PriceChart } from "@/components/PriceChart";
 import { Gallery } from "@/components/Gallery";
 import { TrackDialog } from "@/components/TrackDialog";
 import { DescriptionBox } from "@/components/DescriptionBox";
+import { BackButton } from "@/components/BackButton";
 import { convert, fmtEur, fmtLocal, getFxRates } from "@/lib/fx";
 import { emailConfigured } from "@/lib/mail";
 import { countryFlag, fmtDate } from "@/lib/format";
@@ -86,6 +87,9 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
 
   return (
     <div style={{ padding: "24px 0" }}>
+      <div className="page-back">
+        <BackButton fallback="/products" label="Back to products" />
+      </div>
       <div style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
         <Gallery images={galleryImages} title={product.title} />
         <div style={{ flex: 1, minWidth: 280 }}>
@@ -260,7 +264,9 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
                   </td>
                   <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
                     {m.stored ? (
-                      <a href={`/api/manuals/${m.id}`} target="_blank" rel="noreferrer">
+                      <a
+                        href={`/view/pdf?url=${encodeURIComponent(`/api/manuals/${m.id}`)}&title=${encodeURIComponent(`${m.title}${m.language ? ` (${m.language})` : ""}`)}`}
+                      >
                         View archived manual (PDF)
                       </a>
                     ) : null}

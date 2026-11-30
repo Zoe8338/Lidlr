@@ -4,6 +4,7 @@ import { currentUser } from "@/lib/auth";
 import { toggleTrack, saveTarget, saveNotifSettings } from "@/app/actions";
 import { ProductCard } from "@/components/ProductCard";
 import { DeleteAccountButton } from "@/components/DeleteAccountButton";
+import { BackButton } from "@/components/BackButton";
 import { fmtDate, fmtDateTime } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
@@ -57,6 +58,9 @@ export default async function TrackingPage() {
 
   return (
     <div>
+      <div className="page-back">
+        <BackButton fallback="/" label="Back" />
+      </div>
       <h1 style={{ margin: "24px 0 4px" }}>My tracking</h1>
       <p className="notice">
         You&apos;ll be notified whenever a tracked product{" "}
@@ -73,7 +77,7 @@ export default async function TrackingPage() {
           product&rdquo;.
         </div>
       ) : (
-        <div className="grid">
+        <div className="grid track-grid">
           {tracked.map((t) => {
             const p = t.product;
             const l = p.listings.find((x) => x.currentPrice != null) ?? p.listings[0];
@@ -118,7 +122,8 @@ export default async function TrackingPage() {
       {notifications.length === 0 ? (
         <div className="empty">No notifications yet — we’ll add one here when we spot a change in a product you follow.</div>
       ) : (
-        <table className="prices">
+        <div className="table-scroll">
+          <table className="prices">
           <thead>
             <tr>
               <th>When</th>
@@ -145,7 +150,8 @@ export default async function TrackingPage() {
               </tr>
             ))}
           </tbody>
-        </table>
+          </table>
+        </div>
       )}
 
       <h2 className="section">Notification settings</h2>
