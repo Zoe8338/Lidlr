@@ -364,7 +364,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
         <div className="empty">
           {week === "this" ? (
             <>
-              No deals captured since {thisWeekStart} — product information updates during the week.{" "}
+              No deals captured since {fmtDate(thisWeekStart)} — product information updates during the week.{" "}
               <Link href={qs({ week: "all" })}>Show all current deals</Link>.
             </>
           ) : (
