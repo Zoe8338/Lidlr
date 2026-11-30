@@ -115,19 +115,27 @@ async function translateCheck(): Promise<HealthCheck> {
     return { key: "translate", label: "Translation sidecar", state: "unknown", detail: "not configured (set AUTO_TRANSLATE=1 and ARGOS_URL)" };
   }
   const base = (process.env.ARGOS_URL || "").trim().replace(/\/$/, "");
-  try {
-    const r = await fetch(`${base}/translate`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ q: "test", source: "auto", target: process.env.TRANSLATE_TARGET || "en", format: "text" }),
-      signal: AbortSignal.timeout(8000),
-    });
-    if (r.ok) return { key: "translate", label: "Translation sidecar", state: "ok", detail: `answered a test request (${base})` };
-    if (r.status === 503) return { key: "translate", label: "Translation sidecar", state: "warn", detail: `reachable but still loading models (HTTP 503) — retry in a few minutes` };
-    return { key: "translate", label: "Translation sidecar", state: "fail", detail: `HTTP ${r.status} from ${base}` };
-  } catch (e) {
-    return { key: "translate", label: "Translation sidecar", state: "fail", detail: `${fetchErrText(e)} — ${base} unreachable; is the lidlr-translate container up?` };
+  let lastErr: unknown = null;
+  // Docker's embedded DNS answers EAI_AGAIN for a few seconds after a
+  // compose up — retry so a container that is merely still settling doesn't
+  // render as a hard failure.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await fetch(`${base}/translate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "test", source: "auto", target: process.env.TRANSLATE_TARGET || "en", format: "text" }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (r.ok) return { key: "translate", label: "Translation sidecar", state: "ok", detail: `answered a test request (${base})` };
+      if (r.status === 503) return { key: "translate", label: "Translation sidecar", state: "warn", detail: `reachable but still loading models (HTTP 503) — retry in a few minutes` };
+      return { key: "translate", label: "Translation sidecar", state: "fail", detail: `HTTP ${r.status} from ${base}` };
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 2) await new Promise((res) => setTimeout(res, 2000));
+    }
   }
+  return { key: "translate", label: "Translation sidecar", state: "fail", detail: `${fetchErrText(lastErr)} — ${base} unreachable after retries; is the lidlr-translate container up?` };
 }
 
 async function mailCheck(): Promise<HealthCheck> {
