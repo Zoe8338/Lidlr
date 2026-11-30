@@ -1,6 +1,6 @@
 import { prisma } from "./db.ts";
 import { runCrawl, evaluateTrackings } from "./lidl/crawler.ts";
-import { COUNTRIES } from "./lidl/catalog.ts";
+import { enabledCountries } from "./countries.ts";
 import { deliverPendingNotifications } from "./notify.ts";
 import { fetchLeaflets, evaluateLeafletOffers } from "./leaflets.ts";
 import { fetchManuals } from "./manuals.ts";
@@ -88,9 +88,9 @@ async function tick() {
     // "hour >= CRAWL_HOUR" keeps every country eligible until it has actually been
     // crawled, so a heavy night (13+ countries share CET) drains over successive
     // ticks (max 4 per tick) instead of being skipped after the 02:00-02:09 window.
-    const due = COUNTRIES.filter(
+    const enabled = await enabledCountries();
+    const due = enabled.filter(
       (c) =>
-        c.enabled &&
         localHour(c.code) >= CRAWL_HOUR &&
         Date.now() - (lastCrawl.get(c.code) ?? 0) > MIN_GAP_MS,
     );
@@ -126,8 +126,8 @@ async function tick() {
       // update.sh runs don't re-crawl a fresh catalog
       boot = false;
       await loadState();
-      const stale = COUNTRIES.filter(
-        (c) => c.enabled && Date.now() - (lastCrawl.get(c.code) ?? 0) > MIN_GAP_MS,
+      const stale = enabled.filter(
+        (c) => Date.now() - (lastCrawl.get(c.code) ?? 0) > MIN_GAP_MS,
       );
       if (stale.length) {
         console.log(`[scheduler] boot catch-up crawl: ${stale.map((c) => c.code).join(",")}`);
@@ -145,7 +145,7 @@ async function tick() {
       await safe("manuals+descriptions", () => fetchManuals({ maxPerRun: 150 }));
       await safe("image-archive", () => fetchImages({ maxPerRun: 400 }));
       lastLeaflets = Date.now();
-      for (const c of COUNTRIES.filter((c) => c.enabled)) {
+      for (const c of enabled) {
         if (!lastLeafletFetch.get(c.code)) await markLeafletFetched(c.code);
       }
     }

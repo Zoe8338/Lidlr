@@ -6,8 +6,8 @@ import { recordAudit } from "@/lib/audit";
 import { mergeProducts } from "@/lib/merge";
 import { setFlash } from "./flash";
 
-async function guard() {
-  return guardAdmin();
+function guard() {
+  return guardAdmin("products");
 }
 
 /**
@@ -23,6 +23,7 @@ export async function adminMergeSuggestion(formData: FormData) {
   const form = new FormData();
   form.set("keep", keep);
   form.set("drop", drop);
+  form.set("confirm", "on");
   await adminMergeProducts(form);
 }
 
@@ -34,6 +35,7 @@ export async function adminMergeProducts(formData: FormData) {
   const keepErp = String(formData.get("keep") || "").trim();
   const dropErp = String(formData.get("drop") || "").trim();
   if (!keepErp || !dropErp) throw new Error("Both products are required");
+  if (formData.get("confirm") !== "on") throw new Error("Review the merge preview and tick the confirmation box first");
   try {
     await mergeProducts(keepErp, dropErp);
     await recordAudit({ actor: admin.email, action: "product.merge", target: `${dropErp} → ${keepErp}` });

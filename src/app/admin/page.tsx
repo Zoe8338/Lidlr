@@ -6,19 +6,28 @@ import { redirect } from "next/navigation";
 import { notFound } from "next/navigation";
 import { currentUser } from "@/lib/auth";
 import { prisma } from "@/lib/db";
-import { currentAdmin } from "@/lib/admin";
+import { currentAdmin, roleCan, adminRole, type AdminRole } from "@/lib/admin";
 import { COUNTRIES } from "@/lib/lidl/catalog";
+import { enabledCountries } from "@/lib/countries";
 import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
 import { systemHealth, type HealthCheck } from "@/lib/health";
 import { recentJobRuns } from "@/lib/jobs";
 import {
+  adminCancelNotification,
+  adminCleanOrphans,
   adminCreateLeaflet,
   adminDeleteLeaflet,
   adminDeleteMedia,
+  adminRetryNotification,
   adminRunJob,
   adminSaveLeaflet,
   adminSetLeafletPdf,
 } from "./actions";
+import { adminCheckDb, adminSendTestEmail } from "./systemActions";
+import { adminRevokeSessions, adminDeleteUser, adminRetentionCleanup } from "./userActions";
+import { adminToggleCountry } from "./countryActions";
+import { adminCreateApiKey, adminDeleteApiKey, adminRevokeApiKey } from "./apikeyActions";
+import { readKeyOnce } from "./keyonce";
 import { readJobStatus } from "./job";
 import { readFlash } from "./flash";
 import {
@@ -37,34 +46,57 @@ export const dynamic = "force-dynamic";
 
 export const metadata = { title: "Admin — Lidlr", robots: { index: false, follow: false } };
 
-const TABS = [
-  ["overview", "Overview"],
-  ["jobs", "Jobs"],
-  ["leaflets", "Leaflets"],
-  ["products", "Products"],
-  ["media", "Media"],
-  ["audit", "Audit"],
-] as const;
+// Grouped admin navigation. Each tab carries the capability its server
+// actions enforce; tabs are filtered by the signed-in admin's role.
+const TAB_GROUPS: { label: string; tabs: readonly (readonly [string, string, string])[] }[] = [
+  { label: "Dashboard", tabs: [["overview", "Overview", "view"], ["audit", "Audit", "audit"]] },
+  {
+    label: "Catalogue",
+    tabs: [
+      ["products", "Products", "products"],
+      ["quality", "Data quality", "quality"],
+      ["prices", "Price monitoring", "prices"],
+      ["leaflets", "Leaflets", "leaflets"],
+      ["media", "Media", "media"],
+    ],
+  },
+  {
+    label: "Operations",
+    tabs: [["jobs", "Jobs", "jobs"], ["countries", "Countries", "countries"], ["notifications", "Notifications", "notifications"]],
+  },
+  { label: "Users", tabs: [["users", "Users", "users"]] },
+  { label: "System", tabs: [["api", "API keys", "api"], ["system", "System", "system"]] },
+];
 
-const COUNTRIES_CODES = COUNTRIES.filter((c) => c.enabled).map((c) => c.code);
+const TABS = TAB_GROUPS.flatMap((g) => g.tabs);
 
-function Tabs({ active }: { active: string }) {
+
+function Tabs({ active, role }: { active: string; role: AdminRole }) {
   return (
-    <nav className="admin-tabs">
-      {TABS.map(([id, label]) => (
-        <Link
-          key={id}
-          href={`/admin?tab=${id}`}
-          className="admin-tab"
-          style={
-            active === id
-              ? { background: "var(--accent)", color: "var(--on-accent, #fff)", borderColor: "transparent" }
-              : undefined
-          }
-        >
-          {label}
-        </Link>
-      ))}
+    <nav className="admin-tabs" style={{ flexWrap: "wrap", rowGap: 6 }}>
+      {TAB_GROUPS.map((grp) => {
+        const tabs = grp.tabs.filter(([, , cap]) => roleCan(role, cap));
+        if (!tabs.length) return null;
+        return (
+          <span key={grp.label} style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+            <span className="meta" style={{ padding: "0 2px" }}>{grp.label}</span>
+            {tabs.map(([id, label]) => (
+              <Link
+                key={id}
+                href={`/admin?tab=${id}`}
+                className="admin-tab"
+                style={
+                  active === id
+                    ? { background: "var(--accent)", color: "var(--on-accent, #fff)", borderColor: "transparent" }
+                    : undefined
+                }
+              >
+                {label}
+              </Link>
+            ))}
+          </span>
+        );
+      })}
     </nav>
   );
 }
@@ -203,10 +235,11 @@ async function Overview() {
 
 async function Jobs() {
   const runs = await recentJobRuns(15);
+  const enabled = await enabledCountries();
   const countrySelect = (
-    <select name="cc" defaultValue="PT" className="input">
-      {COUNTRIES_CODES.map((c) => (
-        <option key={c} value={c}>{countryFlag(c)} {c}</option>
+    <select name="cc" defaultValue={enabled[0]?.code ?? "PT"} className="input">
+      {enabled.map((c) => (
+        <option key={c.code} value={c.code}>{countryFlag(c.code)} {c.code}</option>
       ))}
     </select>
   );
@@ -391,11 +424,12 @@ async function Leaflets({ cc }: { cc: string | null }) {
   if (!cc) {
     const grouped = await prisma.leaflet.groupBy({ by: ["countryCode"], _count: { _all: true } });
     const counts = new Map(grouped.map((g) => [g.countryCode, g._count._all]));
+    const enabled = await enabledCountries();
     return (
       <>
         <p className="meta">Pick a storefront to manage its archived leaflets.</p>
         <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(170px, 1fr))" }}>
-          {COUNTRIES.filter((c) => c.enabled).map((c) => {
+          {enabled.map((c) => {
             const n = counts.get(c.code) ?? 0;
             return (
               <Link
@@ -669,29 +703,117 @@ async function MergeSuggestions() {
   );
 }
 
-async function Products({ q }: { q: string }) {
-  const results = q
-    ? await prisma.product.findMany({
-        where: {
-          OR: [
-            { erpNumber: { contains: q } },
-            { title: { contains: q } },
-            { titleEn: { contains: q } },
-            { brandName: { contains: q } },
-          ],
-        },
-        orderBy: { lastSeen: "desc" },
-        take: 5,
-      })
-    : [];
+const PRODUCT_FILTERS: readonly (readonly [string, string, object])[] = [
+  ["", "All", {}],
+  ["removed", "Removed", { removed: true }],
+  ["noEn", "Missing English title", { titleEn: null, removed: false }],
+  ["noImage", "Missing image", { imageUrl: null, removed: false }],
+  ["noIans", "Missing IANs", { ians: null, removed: false }],
+];
+
+const PRODUCTS_PAGE = 20;
+
+async function MergePreview({ keep, drop }: { keep: string; drop: string }) {
+  const rows = await prisma.product.findMany({
+    where: { erpNumber: { in: [keep, drop] } },
+    include: { _count: { select: { listings: true, manuals: true, trackings: true, snapshots: true, notifications: true } } },
+  });
+  const a = rows.find((r) => r.erpNumber === keep);
+  const b = rows.find((r) => r.erpNumber === drop);
+  if (!a || !b) {
+    return <div className="empty" style={{ marginTop: 12 }}>Both ERP numbers must exist in the catalog to preview a merge.</div>;
+  }
+  const cmp: [string, string | null, string | null][] = [
+    ["title", a.title, b.title],
+    ["title EN", a.titleEn, b.titleEn],
+    ["brand", a.brandName, b.brandName],
+    ["IANs", a.ians, b.ians],
+    ["image", a.imageUrl, b.imageUrl],
+    ["listings", String(a._count.listings), String(b._count.listings)],
+    ["snapshots", String(a._count.snapshots), String(b._count.snapshots)],
+    ["trackings", String(a._count.trackings), String(b._count.trackings)],
+    ["notifications", String(a._count.notifications), String(b._count.notifications)],
+    ["manuals", String(a._count.manuals), String(b._count.manuals)],
+    ["first seen", fmtDate(a.firstSeen), fmtDate(b.firstSeen)],
+    ["last seen", fmtDate(a.lastSeen), fmtDate(b.lastSeen)],
+  ];
+  return (
+    <div className="card" style={{ padding: 16, marginTop: 12, borderColor: "var(--accent)" }}>
+      <strong>Merge preview</strong>
+      <p className="meta" style={{ marginTop: 4 }}>
+        <strong>{keep}</strong> survives; <strong>{drop}</strong> is deleted and everything moves onto {keep}.
+        Empty fields on {keep} are filled from {drop}. Merging is transactional and audited; it cannot be undone.
+      </p>
+      <div style={{ overflowX: "auto", marginTop: 8 }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+          <thead>
+            <tr>
+              <th className="meta" style={{ textAlign: "left", padding: 4 }}>field</th>
+              <th className="meta" style={{ textAlign: "left", padding: 4 }}>keep: {keep}</th>
+              <th className="meta" style={{ textAlign: "left", padding: 4 }}>drop: {drop}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {cmp.map(([k, va, vb]) => (
+              <tr key={k} style={{ borderTop: "1px solid var(--border, #ddd)" }}>
+                <td className="meta" style={{ padding: 4 }}>{k}</td>
+                <td style={{ padding: 4, overflowWrap: "anywhere" }}>{va || "—"}</td>
+                <td style={{ padding: 4, overflowWrap: "anywhere" }}>{vb || "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <form action={adminMergeProducts} style={{ display: "grid", gap: 8, marginTop: 12 }}>
+        <input type="hidden" name="keep" value={keep} />
+        <input type="hidden" name="drop" value={drop} />
+        <label className="check">
+          <input type="checkbox" name="confirm" required />
+          I have reviewed the comparison and want to merge {drop} into {keep}
+        </label>
+        <div><button className="button" type="submit" style={{ color: "crimson", borderColor: "crimson" }}>Merge now</button></div>
+      </form>
+    </div>
+  );
+}
+
+async function Products({ q, filter, page, keep, drop }: { q: string; filter: string; page: number; keep: string; drop: string }) {
+  const filterDef = PRODUCT_FILTERS.find(([id]) => id === filter);
+  const where = { ...(filterDef ? filterDef[2] : {}), ...(q ? { OR: [
+    { erpNumber: { contains: q } },
+    { title: { contains: q } },
+    { titleEn: { contains: q } },
+    { brandName: { contains: q } },
+  ] } : {}) };
+  const [total, results] = await Promise.all([
+    q || filter ? prisma.product.count({ where }) : Promise.resolve(0),
+    q || filter
+      ? prisma.product.findMany({ where, orderBy: { lastSeen: "desc" }, skip: (page - 1) * PRODUCTS_PAGE, take: PRODUCTS_PAGE })
+      : Promise.resolve([]),
+  ]);
+  const pageCount = Math.max(1, Math.ceil(total / PRODUCTS_PAGE));
+  const baseQs = (p: number) => `/admin?tab=products&q=${encodeURIComponent(q)}&filter=${encodeURIComponent(filter)}&ppage=${p}`;
   return (
     <>
       <form method="get" action="/admin" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
         <input type="hidden" name="tab" value="products" />
-        <input className="input" type="search" name="q" defaultValue={q} placeholder="Search by ERP number, title or brand…" style={{ flex: "1 1 320px" }} />
+        <input className="input" type="search" name="q" defaultValue={q} placeholder="Search by ERP, IAN, title or brand…" style={{ flex: "1 1 320px" }} />
+        <select className="input" name="filter" defaultValue={filter} style={{ maxWidth: 220 }}>
+          {PRODUCT_FILTERS.map(([id, label]) => (
+            <option key={id} value={id}>{label}</option>
+          ))}
+        </select>
         <button className="button" type="submit">Search</button>
       </form>
-      {q && results.length === 0 ? <div className="empty">No products match &ldquo;{q}&rdquo;.</div> : null}
+      {(q || filter) && results.length === 0 ? <div className="empty">No products match.</div> : null}
+      {keep && drop ? <MergePreview keep={keep} drop={drop} /> : null}
+      {pageCount > 1 ? (
+        <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+          {page > 1 ? <Link className="button ghost" href={baseQs(page - 1)}>← Prev</Link> : null}
+          <span className="meta">{total} product(s) · page {page}/{pageCount}</span>
+          {page < pageCount ? <Link className="button ghost" href={baseQs(page + 1)}>Next →</Link> : null}
+        </div>
+      ) : null}
 
       <details className="card" style={{ padding: 14, marginTop: 16 }} open={!q}>
         <summary><strong>Import from ParkPrice (specific products)</strong></summary>
@@ -725,15 +847,17 @@ async function Products({ q }: { q: string }) {
       <details className="card" style={{ padding: 14, marginTop: 12 }} open={!q}>
         <summary><strong>Merge duplicate products</strong></summary>
         <div style={{ display: "grid", gap: 10, marginTop: 10 }}>
-          <form action={adminMergeProducts} style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <form method="get" action="/admin" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input type="hidden" name="tab" value="products" />
             <input className="input" name="keep" placeholder="keep ERP…" style={{ width: 180 }} />
             <input className="input" name="drop" placeholder="merge (delete) ERP…" style={{ width: 180 }} />
-            <button className="button" type="submit">Merge</button>
+            <button className="button" type="submit">Preview merge</button>
           </form>
           <span className="meta">
-            Merging moves all listings, snapshots, trackings, notifications, manuals and
-            leaflet offers onto the kept product, fills its empty fields from the other,
-            and deletes the duplicate.
+            Previewing shows a field-by-field comparison and dependency counts first; merging
+            moves all listings, snapshots, trackings, notifications, manuals and leaflet
+            offers onto the kept product, fills its empty fields from the other, and deletes
+            the duplicate.
           </span>
           <strong style={{ marginTop: 4 }}>Suggested duplicates</strong>
           <MergeSuggestions />
@@ -830,6 +954,548 @@ async function Audit({ page }: { page: number }) {
           {page < pageCount ? <Link className="button ghost" href={`/admin?tab=audit&page=${page + 1}`}>Next →</Link> : null}
         </div>
       ) : null}
+    </>
+  );
+}
+
+// ---- Notifications tab (Phase 1: notification centre) -----------------------
+
+const NOTIF_PAGE = 50;
+
+async function Notifications({ page }: { page: number }) {
+  const [pending, delivered, total] = await Promise.all([
+    prisma.notification.count({ where: { emailed: false, whatsapp: false } }),
+    prisma.notification.count({ where: { OR: [{ emailed: true }, { whatsapp: true }] } }),
+    prisma.notification.count(),
+  ]);
+  const pageCount = Math.max(1, Math.ceil(total / NOTIF_PAGE));
+  const rows = await prisma.notification.findMany({
+    orderBy: { createdAt: "desc" },
+    skip: (page - 1) * NOTIF_PAGE,
+    take: NOTIF_PAGE,
+    include: { user: { select: { email: true } } },
+  });
+  return (
+    <>
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))" }}>
+        {[
+          ["Pending delivery", pending],
+          ["Delivered", delivered],
+          ["Total", total],
+        ].map(([label, n]) => (
+          <div key={String(label)} className="card" style={{ padding: 14 }}>
+            <div className="meta">{label}</div>
+            <div style={{ fontSize: 24, fontWeight: 700 }}>{n as number}</div>
+          </div>
+        ))}
+      </div>
+      <p className="meta" style={{ marginTop: 12 }}>
+        Pending rows are picked up by the scheduler&apos;s delivery pass. Retrying a delivered
+        notification re-sends it — only do that when the first send actually failed.
+      </p>
+      <form action={adminSendTestEmail} style={{ margin: "8px 0 16px" }}>
+        <button className="button ghost" type="submit">Send test email to me</button>
+      </form>
+      <div style={{ display: "grid", gap: 8 }}>
+        {rows.map((n) => {
+          const isPending = !n.emailed && !n.whatsapp;
+          return (
+            <div key={n.id} className="card" style={{ padding: "10px 14px", display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
+              <span className="meta">{fmtDateTime(n.createdAt)}</span>
+              <span className="badge" style={{ color: isPending ? "#b58105" : "#1a7f37" }}>{isPending ? "pending" : "delivered"}</span>
+              <strong style={{ flex: "1 1 240px", minWidth: 0, overflowWrap: "anywhere" }}>{n.title}</strong>
+              <span className="meta">to {n.user?.email ?? `user #${n.userId}`}</span>
+              <span className="meta">{[n.viaEmail ? "email" : null, n.viaWhatsapp ? "whatsapp" : null].filter(Boolean).join(" + ") || "—"}</span>
+              {isPending ? (
+                <form action={adminCancelNotification}>
+                  <input type="hidden" name="id" value={n.id} />
+                  <button className="button ghost" type="submit" style={{ color: "crimson", borderColor: "crimson" }}>Cancel</button>
+                </form>
+              ) : (
+                <form action={adminRetryNotification}>
+                  <input type="hidden" name="id" value={n.id} />
+                  <button className="button ghost" type="submit">Retry</button>
+                </form>
+              )}
+            </div>
+          );
+        })}
+        {rows.length === 0 ? <div className="empty">No notifications yet.</div> : null}
+      </div>
+      {pageCount > 1 ? (
+        <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+          {page > 1 ? <Link className="button ghost" href={`/admin?tab=notifications&page=${page - 1}`}>← Prev</Link> : null}
+          <span className="meta">page {page}/{pageCount}</span>
+          {page < pageCount ? <Link className="button ghost" href={`/admin?tab=notifications&page=${page + 1}`}>Next →</Link> : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+// ---- Users tab (Phase 1: user support, Phase 4: privacy ops) -----------------
+
+const USERS_PAGE = 20;
+
+async function Users({ q, page }: { q: string; page: number }) {
+  const where = q ? { email: { contains: q } } : {};
+  const total = await prisma.user.count({ where });
+  const pageCount = Math.max(1, Math.ceil(total / USERS_PAGE));
+  const rows = await prisma.user.findMany({
+    where,
+    orderBy: { createdAt: "desc" },
+    skip: (page - 1) * USERS_PAGE,
+    take: USERS_PAGE,
+    select: {
+      id: true,
+      email: true,
+      notifyEmail: true,
+      notifyWhatsapp: true,
+      whatsappPhone: true,
+      createdAt: true,
+      _count: { select: { trackings: true, notifications: true, sessions: true } },
+    },
+  });
+  const activeByUser = new Map(
+    (
+      await prisma.session.groupBy({
+        by: ["userId"],
+        where: { userId: { in: rows.map((r) => r.id) }, revokedAt: null, expiresAt: { gt: new Date() } },
+        _count: { _all: true },
+      })
+    ).map((g) => [g.userId, g._count._all]),
+  );
+  return (
+    <>
+      <form method="get" action="/admin" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 12 }}>
+        <input type="hidden" name="tab" value="users" />
+        <input className="input" type="search" name="q" defaultValue={q} placeholder="Search by email…" style={{ flex: "1 1 280px" }} />
+        <button className="button" type="submit">Search</button>
+      </form>
+      <details className="card" style={{ padding: 14, marginBottom: 16 }}>
+        <summary><strong>Privacy retention cleanup</strong></summary>
+        <form action={adminRetentionCleanup} style={{ display: "grid", gap: 8, marginTop: 10 }}>
+          <span className="meta">Removes login codes and sessions that expired or were revoked more than 30 days ago. Idempotent and safe to run any time.</span>
+          <label className="check">
+            <input type="checkbox" name="confirm" required />
+            run the cleanup now
+          </label>
+          <div><button className="button" type="submit">Run retention cleanup</button></div>
+        </form>
+      </details>
+      <p className="meta" style={{ marginBottom: 12 }}>
+        {total} user{total === 1 ? "" : "s"}. WhatsApp keys and session tokens are never shown here.
+      </p>
+      <div style={{ display: "grid", gap: 10 }}>
+        {rows.map((u) => (
+          <div key={u.id} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
+            <div style={{ display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
+              <strong>{u.email}</strong>
+              <span className="meta">registered {fmtDate(u.createdAt)}</span>
+              <span className="meta">{u._count.trackings} tracking(s)</span>
+              <span className="meta">{u._count.notifications} notification(s)</span>
+              <span className="meta">{activeByUser.get(u.id) ?? 0} active session(s)</span>
+              <span className="meta">alerts: {[u.notifyEmail ? "email" : null, u.notifyWhatsapp ? "whatsapp" : null].filter(Boolean).join(" + ") || "none"}</span>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <form action={adminRevokeSessions}>
+                <input type="hidden" name="id" value={u.id} />
+                <button className="button ghost" type="submit">Revoke sessions</button>
+              </form>
+              <a className="button ghost" href={`/admin/api/users/${u.id}/export`}>Export data (JSON)</a>
+              <details>
+                <summary className="button ghost" style={{ display: "inline-flex", alignItems: "center", color: "crimson", borderColor: "crimson" }}>Delete user…</summary>
+                <form action={adminDeleteUser} style={{ display: "grid", gap: 8, marginTop: 8, padding: 12, border: "1px solid crimson", borderRadius: 8 }}>
+                  <span className="meta">Permanently deletes this account with all trackings, notifications, sessions and login codes. Type the exact email to confirm.</span>
+                  <input className="input" name="confirmEmail" placeholder={u.email} style={{ maxWidth: 320 }} />
+                  <input type="hidden" name="id" value={u.id} />
+                  <div><button className="button" type="submit" style={{ color: "crimson", borderColor: "crimson" }}>Delete permanently</button></div>
+                </form>
+              </details>
+            </div>
+          </div>
+        ))}
+        {rows.length === 0 ? <div className="empty">No users match “{q}”.</div> : null}
+      </div>
+      {pageCount > 1 ? (
+        <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+          {page > 1 ? <Link className="button ghost" href={`/admin?tab=users&q=${encodeURIComponent(q)}&page=${page - 1}`}>← Prev</Link> : null}
+          <span className="meta">page {page}/{pageCount}</span>
+          {page < pageCount ? <Link className="button ghost" href={`/admin?tab=users&q=${encodeURIComponent(q)}&page=${page + 1}`}>Next →</Link> : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+// ---- Data quality tab (Phase 2) ----------------------------------------------
+
+async function Quality() {
+  const staleCutoff = new Date(Date.now() - 7 * 86400_000);
+  const [noEn, noDesc, noImg, noIans, noPrice, stale, suspicious, missingPdf] = await Promise.all([
+    prisma.product.count({ where: { titleEn: null, removed: false } }),
+    prisma.product.count({ where: { description: null, removed: false } }),
+    prisma.product.count({ where: { imageUrl: null, removed: false } }),
+    prisma.product.count({ where: { ians: null, removed: false } }),
+    prisma.listing.count({ where: { currentPrice: null } }),
+    prisma.listing.count({ where: { OR: [{ priceUpdatedAt: null }, { priceUpdatedAt: { lt: staleCutoff } }] } }),
+    prisma.listing.count({ where: { OR: [{ currentPrice: { lte: 0 } }, { currentPrice: { gt: 50000 } }] } }),
+    prisma.leaflet.count({ where: { pdfStored: false } }),
+  ]);
+  const previews = await Promise.all([
+    prisma.product.findMany({ where: { titleEn: null, removed: false }, select: { erpNumber: true }, take: 8, orderBy: { lastSeen: "desc" } }),
+    prisma.product.findMany({ where: { description: null, removed: false }, select: { erpNumber: true }, take: 8, orderBy: { lastSeen: "desc" } }),
+    prisma.product.findMany({ where: { imageUrl: null, removed: false }, select: { erpNumber: true }, take: 8, orderBy: { lastSeen: "desc" } }),
+    prisma.product.findMany({ where: { ians: null, removed: false }, select: { erpNumber: true }, take: 8, orderBy: { lastSeen: "desc" } }),
+  ]);
+  const queues: [string, number, string, string[]][] = [
+    ["Missing English title", noEn, "run the “Translate everything” job", previews[0].map((p) => p.erpNumber)],
+    ["Missing description", noDesc, "run the “Manuals + descriptions” job", previews[1].map((p) => p.erpNumber)],
+    ["Missing image", noImg, "run the “Archive images” job", previews[2].map((p) => p.erpNumber)],
+    ["Missing IAN numbers", noIans, "run a crawl so products capture IANs", previews[3].map((p) => p.erpNumber)],
+  ];
+  return (
+    <>
+      <p className="meta">Completeness queues computed live from the catalogue. Fix suggestions point at the Jobs tab.</p>
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))", marginTop: 12 }}>
+        {queues.map(([label, n, fix, erps]) => (
+          <div key={label} className="card" style={{ padding: 14 }}>
+            <div className="title">{label}</div>
+            <div style={{ fontSize: 24, fontWeight: 700 }}>{n}</div>
+            <div className="meta">{fix}</div>
+            {erps.length ? (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                {erps.map((erp) => (
+                  <Link key={erp} className="button ghost" href={`/admin?tab=products&q=${erp}`} style={{ fontSize: 12, padding: "2px 8px" }}>{erp}</Link>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ))
+        }
+        <div className="card" style={{ padding: 14 }}>
+          <div className="title">Listings without a price</div>
+          <div style={{ fontSize: 24, fontWeight: 700 }}>{noPrice}</div>
+          <div className="meta">usually fresh listings awaiting the next crawl</div>
+        </div>
+        <div className="card" style={{ padding: 14 }}>
+          <div className="title">Stale listings (7+ days)</div>
+          <div style={{ fontSize: 24, fontWeight: 700 }}>{stale}</div>
+          <div className="meta">price not refreshed in a week — check crawler health for that country</div>
+        </div>
+        <div className="card" style={{ padding: 14 }}>
+          <div className="title">Suspicious prices</div>
+          <div style={{ fontSize: 24, fontWeight: 700 }}>{suspicious}</div>
+          <div className="meta">zero, negative or implausibly high — review before trusting analytics</div>
+        </div>
+        <div className="card" style={{ padding: 14 }}>
+          <div className="title">Leaflets without archived PDF</div>
+          <div style={{ fontSize: 24, fontWeight: 700 }}>{missingPdf}</div>
+          <div className="meta">manage them on the Leaflets tab</div>
+        </div>
+      </div>
+      <p className="meta" style={{ marginTop: 12 }}>
+        Duplicate products are handled by the merge suggestions on the Products tab.
+      </p>
+    </>
+  );
+}
+
+// ---- Price monitoring tab (Phase 3) ------------------------------------------
+
+function fmtPrice(n: number | null | undefined, cc?: string): string {
+  if (n == null) return "—";
+  return `${n.toFixed(2)}${cc ? ` (${cc})` : ""}`;
+}
+
+async function Prices() {
+  const snaps = await prisma.snapshot.findMany({
+    orderBy: { takenAt: "desc" },
+    take: 500,
+    include: {
+      listing: { select: { countryCode: true } },
+      product: { select: { titleEn: true, title: true } },
+    },
+  });
+  type Change = { erp: string; title: string; cc: string; old: number | null; now: number | null; at: Date };
+  const lastPrice = new Map<number, number | null>();
+  const changes: Change[] = [];
+  for (const s of snaps) {
+    const prev = lastPrice.get(s.listingId);
+    lastPrice.set(s.listingId, s.price);
+    if (prev !== undefined && prev !== s.price) {
+      changes.push({
+        erp: s.erpNumber,
+        title: s.product?.titleEn || s.product?.title || s.erpNumber,
+        cc: s.listing?.countryCode ?? "?",
+        old: prev,
+        now: s.price,
+        at: s.takenAt,
+      });
+    }
+  }
+  const recent = changes.slice(0, 30);
+  const cutoff30 = Date.now() - 30 * 86400_000;
+  const largest = changes
+    .filter((c) => c.at.getTime() >= cutoff30 && c.old != null && c.now != null && c.old !== 0)
+    .sort((a, b) => Math.abs(b.now! - b.old!) - Math.abs(a.now! - a.old!))
+    .slice(0, 10);
+  const staleCutoff = new Date(Date.now() - 3 * 86400_000);
+  const [staleTotal, staleByCountry, coverage] = await Promise.all([
+    prisma.listing.count({ where: { OR: [{ priceUpdatedAt: null }, { priceUpdatedAt: { lt: staleCutoff } }] } }),
+    prisma.listing.groupBy({ by: ["countryCode"], where: { OR: [{ priceUpdatedAt: null }, { priceUpdatedAt: { lt: staleCutoff } }] }, _count: { _all: true }, orderBy: { _count: { countryCode: "desc" } } }),
+    prisma.listing.groupBy({ by: ["countryCode"], _count: { _all: true, currentPrice: true } }),
+  ]);
+  const covByCc = new Map(coverage.map((g) => [g.countryCode, g._count]));
+  return (
+    <>
+      <h2>Largest changes (30 days)</h2>
+      <div style={{ display: "grid", gap: 8 }}>
+        {largest.map((c, i) => (
+          <div key={i} className="card" style={{ padding: "10px 14px", display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
+            <span className="meta">{fmtDateTime(c.at)}</span>
+            <strong>{c.title}</strong>
+            <span className="badge">{countryFlag(c.cc)} {c.cc}</span>
+            <span className="meta">{fmtPrice(c.old)} → <strong>{fmtPrice(c.now)}</strong></span>
+            <Link className="meta" href={`/admin?tab=products&q=${c.erp}`}>{c.erp} ↗</Link>
+          </div>
+        ))}
+        {largest.length === 0 ? <div className="empty">No price changes recorded in the last 30 days.</div> : null}
+      </div>
+      <h2 style={{ marginTop: 24 }}>Recent changes (newest {recent.length})</h2>
+      <div style={{ display: "grid", gap: 6 }}>
+        {recent.map((c, i) => (
+          <div key={i} className="card" style={{ padding: "8px 14px", display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
+            <span className="meta">{fmtDateTime(c.at)}</span>
+            <span style={{ flex: "1 1 220px", minWidth: 0, overflowWrap: "anywhere" }}>{c.title}</span>
+            <span className="meta">{countryFlag(c.cc)} {c.cc}</span>
+            <span className="meta">{fmtPrice(c.old)} → {fmtPrice(c.now)}</span>
+          </div>
+        ))}
+        {recent.length === 0 ? <div className="meta">No changes yet.</div> : null}
+      </div>
+      <h2 style={{ marginTop: 24 }}>Coverage &amp; freshness per country</h2>
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))" }}>
+        {COUNTRIES.filter((c) => covByCc.has(c.code)).map((c) => {
+          const cnt = covByCc.get(c.code)!;
+          const staleN = staleByCountry.find((s) => s.countryCode === c.code)?._count._all ?? 0;
+          return (
+            <div key={c.code} className="card" style={{ padding: 14 }}>
+              <div className="title">{countryFlag(c.code)} {c.name}</div>
+              <div className="meta">{cnt.currentPrice} priced / {cnt._all} listing(s)</div>
+              <div className="meta" style={{ color: staleN ? "#b58105" : undefined }}>{staleN} stale (3+ days)</div>
+            </div>
+          );
+        })}
+      </div>
+      <p className="meta" style={{ marginTop: 12 }}>{staleTotal} stale listing(s) in total. Prices shown are online shop prices — not confirmed local shelf stock.</p>
+    </>
+  );
+}
+
+// ---- Countries tab (Phase 3: storefront management) ---------------------------
+
+async function Countries() {
+  const [rows, listingCounts, leafletCounts] = await Promise.all([
+    prisma.country.findMany(),
+    prisma.listing.groupBy({ by: ["countryCode"], _count: { _all: true } }),
+    prisma.leaflet.groupBy({ by: ["countryCode"], _count: { _all: true } }),
+  ]);
+  const rowByCode = new Map(rows.map((r) => [r.code, r]));
+  const listingsByCode = new Map(listingCounts.map((g) => [g.countryCode, g._count._all]));
+  const leafletsByCode = new Map(leafletCounts.map((g) => [g.countryCode, g._count._all]));
+  return (
+    <>
+      <p className="meta">
+        Disabling a storefront stops scheduled and admin crawls + leaflet fetches for it
+        (takes effect immediately, no restart). Already-crawled data stays visible on the
+        public site.
+      </p>
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", marginTop: 12 }}>
+        {COUNTRIES.map((c) => {
+          const row = rowByCode.get(c.code);
+          const enabled = row ? row.enabled : c.enabled;
+          return (
+            <form key={c.code} action={adminToggleCountry} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
+              <div className="title">
+                {countryFlag(c.code)} {c.name} <span className="badge">{c.code}</span>{" "}
+                <span className="badge" style={{ color: enabled ? "#1a7f37" : "crimson" }}>{enabled ? "enabled" : "disabled"}</span>
+              </div>
+              <div className="meta">{c.host} · {c.locale} · {c.currency}</div>
+              <div className="meta">
+                last crawl: {row?.lastCrawledAt ? fmtDate(row.lastCrawledAt) : "never"} · last leaflets: {row?.lastLeafletAt ? fmtDate(row.lastLeafletAt) : "never"}
+              </div>
+              <div className="meta">{listingsByCode.get(c.code) ?? 0} listing(s) · {leafletsByCode.get(c.code) ?? 0} leaflet(s)</div>
+              <input type="hidden" name="cc" value={c.code} />
+              <label className="check">
+                <input type="checkbox" name="enabled" defaultChecked={enabled} />
+                enabled
+              </label>
+              {!enabled ? (
+                <label className="check">
+                  <input type="checkbox" name="confirm" />
+                  I understand this stops all crawling for this storefront
+                </label>
+              ) : null}
+              <div><button className="button ghost" type="submit">Save</button></div>
+            </form>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+// ---- API keys tab (Phase 4) ---------------------------------------------------
+
+async function Api() {
+  const keys = await prisma.apiKey.findMany({ orderBy: { createdAt: "desc" }, take: 50 });
+  const fresh = readKeyOnce();
+  return (
+    <>
+      {fresh ? (
+        <div className="card" style={{ padding: 16, marginBottom: 16, borderColor: "var(--accent)" }}>
+          <strong>New API key “{fresh.name}” — shown only once</strong>
+          <p className="meta" style={{ margin: "8px 0" }}>Copy it now; it cannot be retrieved again (only its SHA-256 hash is stored).</p>
+          <code style={{ wordBreak: "break-all", fontSize: 13 }}>{fresh.raw}</code>
+        </div>
+      ) : null}
+      <h2>Create a key</h2>
+      <form action={adminCreateApiKey} className="card" style={{ padding: 14, display: "grid", gap: 8, maxWidth: 420 }}>
+        <label className="meta">name
+          <input className="input" name="name" placeholder="external cron crawler" style={{ width: "100%" }} />
+        </label>
+        <label className="meta">scope
+          <select className="input" name="scope" style={{ width: "100%" }}>
+            <option value="crawl">crawl — trigger POST /api/crawl</option>
+          </select>
+        </label>
+        <label className="meta">expires in days (blank = never)
+          <input className="input" name="expiresInDays" type="number" min={1} style={{ width: "100%" }} />
+        </label>
+        <div><button className="button" type="submit">Create API key</button></div>
+      </form>
+      <h2 style={{ marginTop: 24 }}>Existing keys</h2>
+      <div style={{ display: "grid", gap: 8 }}>
+        {keys.map((k) => (
+          <div key={k.id} className="card" style={{ padding: "10px 14px", display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
+            <strong>{k.name}</strong>
+            <code className="meta">{k.prefix}…</code>
+            <span className="badge">scope: {k.scopes}</span>
+            {k.revokedAt ? (
+              <span className="badge" style={{ color: "crimson" }}>revoked {fmtDate(k.revokedAt)}</span>
+            ) : k.expiresAt && k.expiresAt.getTime() < Date.now() ? (
+              <span className="badge" style={{ color: "#b58105" }}>expired</span>
+            ) : (
+              <span className="badge" style={{ color: "#1a7f37" }}>active</span>
+            )}
+            {k.expiresAt ? <span className="meta">expires {fmtDate(k.expiresAt)}</span> : <span className="meta">no expiry</span>}
+            <span className="meta">last used: {k.lastUsedAt ? fmtDateTime(k.lastUsedAt) : "never"}</span>
+            {!k.revokedAt ? (
+              <form action={adminRevokeApiKey}>
+                <input type="hidden" name="id" value={k.id} />
+                <button className="button ghost" type="submit">Revoke</button>
+              </form>
+            ) : (
+              <form action={adminDeleteApiKey}>
+                <input type="hidden" name="id" value={k.id} />
+                <button className="button ghost" type="submit" style={{ color: "crimson", borderColor: "crimson" }}>Delete</button>
+              </form>
+            )}
+          </div>
+        ))}
+        {keys.length === 0 ? <div className="meta">No API keys yet. /api/crawl also accepts the CRAWL_SECRET header for machine-to-machine runs.</div> : null}
+      </div>
+    </>
+  );
+}
+
+// ---- System tab (Phase 4: backups, config, diagnostics) -----------------------
+
+function fmtBytes(n: number): string {
+  if (n > 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  if (n > 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024).toFixed(0)} KB`;
+}
+
+async function System() {
+  const dataDirPath = path.resolve(process.env.DATA_DIR || "data");
+  const rawDb = process.env.DATABASE_URL || "";
+  const dbFile = rawDb.startsWith("file:") ? path.resolve(rawDb.slice(5)) : "";
+  let dbSize: string | null = null;
+  try {
+    if (dbFile && fs.existsSync(dbFile)) dbSize = fmtBytes(fs.statSync(dbFile).size);
+  } catch {
+    // informational only
+  }
+  const backupDir = process.env.BACKUP_DIR ? path.resolve(process.env.BACKUP_DIR) : null;
+  let backups: { name: string; size: number; mtime: Date }[] = [];
+  if (backupDir && fs.existsSync(backupDir)) {
+    backups = fs
+      .readdirSync(backupDir, { withFileTypes: true })
+      .filter((e) => e.isFile())
+      .map((e) => {
+        const st = fs.statSync(path.join(backupDir!, e.name));
+        return { name: e.name, size: st.size, mtime: st.mtime };
+      })
+      .sort((a, b) => b.mtime.getTime() - a.mtime.getTime())
+      .slice(0, 20);
+  }
+  const config: [string, string][] = [
+    ["Crawl hour (local shop time)", String(process.env.CRAWL_HOUR || 2)],
+    ["Leaflet refresh interval", `${Math.round(Number(process.env.LEAFLET_INTERVAL_MS || 12 * 3600 * 1000) / 3600000)} h`],
+    ["Translation reconcile interval", `${Math.round(Number(process.env.RECONCILE_INTERVAL_MS || 24 * 3600 * 1000) / 3600000)} h`],
+    ["Max PDF size (uploads/links)", `${process.env.LEAFLET_MAX_PDF_MB || 60} MB`],
+    ["Translation target language", process.env.TRANSLATE_TARGET || "en"],
+    ["Auto-translate enabled", process.env.AUTO_TRANSLATE === "1" ? "yes" : "no"],
+    ["Translation sidecar", process.env.ARGOS_URL ? "configured" : "not configured"],
+    ["Email provider", process.env.SMTP_HOST ? "SMTP" : process.env.RESEND_API_KEY ? "Resend" : "not configured"],
+    ["Scheduler", process.env.SCHEDULER_DISABLED === "1" ? "disabled" : "enabled"],
+    ["Data directory", dataDirPath],
+  ];
+  return (
+    <>
+      <h2>Configuration (read-only)</h2>
+      <p className="meta">Non-secret runtime settings. Secrets live only in the server&apos;s environment, never here.</p>
+      <div className="card" style={{ padding: 14, display: "grid", gap: 6, maxWidth: 560 }}>
+        {config.map(([k, v]) => (
+          <div key={k} style={{ display: "flex", gap: 12, justifyContent: "space-between", flexWrap: "wrap" }}>
+            <span className="meta">{k}</span>
+            <code>{v}</code>
+          </div>
+        ))}
+      </div>
+      <h2 style={{ marginTop: 24 }}>Database</h2>
+      <div className="card" style={{ padding: 14, display: "grid", gap: 8, maxWidth: 560 }}>
+        <div className="meta">size on disk: {dbSize ?? "unknown"}</div>
+        <form action={adminCheckDb} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <button className="button ghost" type="submit">Run integrity check</button>
+          <span className="meta">read-only SQLite integrity_check</span>
+        </form>
+      </div>
+      <h2 style={{ marginTop: 24 }}>Backups</h2>
+      <div className="card" style={{ padding: 14, display: "grid", gap: 8, maxWidth: 720 }}>
+        {backupDir ? (
+          backups.length ? (
+            <div style={{ display: "grid", gap: 4 }}>
+              {backups.map((b) => (
+                <div key={b.name} style={{ display: "flex", gap: 12, justifyContent: "space-between", flexWrap: "wrap" }}>
+                  <code style={{ wordBreak: "break-all" }}>{b.name}</code>
+                  <span className="meta">{fmtBytes(b.size)} · {fmtDateTime(b.mtime)}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <span className="meta">Backup directory is configured but empty.</span>
+          )
+        ) : (
+          <span className="meta">
+            No BACKUP_DIR configured. Backups come from the persistent <code>lidlr-data</code> docker volume
+            (SQLite DB, PDFs, manuals, images). Verify recoverability by restoring a copy into a scratch
+            container and running the integrity check there before relying on it.
+          </span>
+        )}
+      </div>
     </>
   );
 }
@@ -959,7 +1625,7 @@ async function Media({ kind, page }: { kind: string; page: number }) {
 export default async function AdminPage({
   searchParams,
 }: {
-  searchParams: Promise<{ tab?: string; q?: string; cc?: string; kind?: string; page?: string }>;
+  searchParams: Promise<{ tab?: string; q?: string; cc?: string; kind?: string; page?: string; ppage?: string; filter?: string; keep?: string; drop?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect("/login?next=/admin");
@@ -969,12 +1635,17 @@ export default async function AdminPage({
   if (!admin) notFound();
 
   const sp = await searchParams;
-  const tab = TABS.some(([id]) => id === sp.tab) ? sp.tab! : "overview";
+  const role = adminRole(admin.email);
+  const allowedTabs = TABS.filter(([, , cap]) => roleCan(role, cap)).map(([id]) => id);
+  const tab = allowedTabs.includes(sp.tab || "") ? sp.tab! : "overview";
   const q = (sp.q || "").trim().slice(0, 120);
   const cc = /^[A-Z]{2}$/.test(sp.cc || "") ? sp.cc! : null;
   const mediaKind = ["images", "leaflets", "manuals"].includes(sp.kind || "") ? sp.kind! : "";
-  const mediaPage = Math.max(1, Number(sp.page) || 1);
-  const auditPage = Math.max(1, Number(sp.page) || 1);
+  const page = Math.max(1, Number(sp.page) || 1);
+  const ppage = Math.max(1, Number(sp.ppage) || 1);
+  const filter = (sp.filter || "").trim().slice(0, 20);
+  const keep = (sp.keep || "").trim().slice(0, 40);
+  const drop = (sp.drop || "").trim().slice(0, 40);
 
   return (
     <div>
@@ -983,14 +1654,21 @@ export default async function AdminPage({
         Signed in as <strong>{admin.email}</strong>. Background jobs keep running on the server after
         you leave this page.
       </p>
-      <Tabs active={tab} />
+      <Tabs active={tab} role={role} />
       <AdminToasts />
       {tab === "overview" ? <Overview /> : null}
-      {tab === "jobs" ? <Jobs /> : null}
+      {tab === "audit" ? <Audit page={page} /> : null}
+      {tab === "products" ? <Products q={q} filter={filter} page={ppage} keep={keep} drop={drop} /> : null}
+      {tab === "quality" ? <Quality /> : null}
+      {tab === "prices" ? <Prices /> : null}
       {tab === "leaflets" ? <Leaflets cc={cc} /> : null}
-      {tab === "products" ? <Products q={q} /> : null}
-      {tab === "media" ? <Media kind={mediaKind} page={mediaPage} /> : null}
-      {tab === "audit" ? <Audit page={auditPage} /> : null}
+      {tab === "media" ? <Media kind={mediaKind} page={page} /> : null}
+      {tab === "jobs" ? <Jobs /> : null}
+      {tab === "countries" ? <Countries /> : null}
+      {tab === "notifications" ? <Notifications page={page} /> : null}
+      {tab === "users" ? <Users q={q} page={page} /> : null}
+      {tab === "api" ? <Api /> : null}
+      {tab === "system" ? <System /> : null}
     </div>
   );
 }

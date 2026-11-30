@@ -11,8 +11,8 @@ import { recordAudit } from "@/lib/audit";
 import { COUNTRIES } from "@/lib/lidl/catalog";
 import { setFlash } from "./flash";
 
-async function guard() {
-  return guardAdmin();
+function guard(cap: string) {
+  return guardAdmin(cap);
 }
 
 function dataDir(): string {
@@ -49,7 +49,7 @@ export async function adminRunJob(formData: FormData) {
 }
 
 async function runAdminJob(formData: FormData) {
-  const admin = await guard();
+  const admin = await guard("jobs");
   const job = String(formData.get("job") || "");
   const cc = String(formData.get("cc") || "").trim().toUpperCase() || null;
   if (cc && !COUNTRIES.some((c) => c.enabled && c.code === cc)) {
@@ -254,7 +254,7 @@ async function pdfFromForm(formData: FormData): Promise<Buffer | null> {
 }
 
 export async function adminSaveLeaflet(formData: FormData) {
-  await guard();
+  await guard("leaflets");
   try {
     const id = Number(formData.get("id") || 0);
     if (!id) throw new Error("Leaflet id required");
@@ -296,7 +296,7 @@ export async function adminSaveLeaflet(formData: FormData) {
 }
 
 export async function adminCreateLeaflet(formData: FormData) {
-  await guard();
+  await guard("leaflets");
   try {
     const f = leafletFields(formData);
     if (!f.name) throw new Error("Name is required");
@@ -343,7 +343,7 @@ async function adoptServerPdf(cc: string, src: string, flyerId: string): Promise
 // otherwise a pasted PDF link is downloaded by the server itself. This is
 // what makes "choose from the menu" and "fetch by link" actually work.
 export async function adminSetLeafletPdf(formData: FormData) {
-  await guard();
+  await guard("leaflets");
   try {
     const id = Number(formData.get("id") || 0);
     const leaflet = await prisma.leaflet.findUnique({ where: { id } });
@@ -367,7 +367,7 @@ export async function adminSetLeafletPdf(formData: FormData) {
 // Media manager: delete a file from data/images, data/leaflets/<CC>/ or
 // data/manuals/ and keep the database rows consistent with the disk.
 export async function adminDeleteMedia(formData: FormData) {
-  const admin = await guard();
+  const admin = await guard("media");
   try {
     const kind = String(formData.get("kind") || "");
     const file = path.basename(String(formData.get("file") || "")); // basename blocks path traversal
@@ -416,7 +416,7 @@ export async function adminDeleteMedia(formData: FormData) {
 }
 
 export async function adminDeleteLeaflet(formData: FormData) {
-  const admin = await guard();
+  const admin = await guard("media");
   const id = Number(formData.get("id") || 0);
   if (!id) throw new Error("Leaflet id required");
   const leaflet = await prisma.leaflet.findUnique({ where: { id } });
@@ -438,4 +438,108 @@ export async function adminDeleteLeaflet(formData: FormData) {
   });
   revalidatePath("/admin");
   revalidatePath("/archive");
+}
+
+// ---- Notification centre (operations) ---------------------------------------
+
+// Re-queues a notification for delivery by resetting its channel flags — the
+// next delivery pass sends it again. Audited; duplicate sends are possible if
+// the first delivery actually succeeded, so the UI asks before retrying.
+export async function adminRetryNotification(formData: FormData) {
+  const admin = await guard("notifications");
+  try {
+    const id = Number(formData.get("id") || 0);
+    const n = await prisma.notification.findUnique({ where: { id } });
+    if (!n) throw new Error("Notification not found");
+    if (!n.emailed && !n.whatsapp) throw new Error("This notification is still pending — nothing to retry");
+    await prisma.notification.update({ where: { id }, data: { emailed: false, whatsapp: false } });
+    await recordAudit({ actor: admin.email, action: "notification.retry", target: `notification #${id} (user #${n.userId})` });
+    setFlash(`Re-queued notification #${id} for delivery.`);
+  } catch (err) {
+    setFlash(err instanceof Error ? err.message : String(err), false);
+  }
+  revalidatePath("/admin");
+}
+
+// Cancels a pending notification by deleting it (sent history is kept, so this
+// only ever removes undelivered rows). Audited.
+export async function adminCancelNotification(formData: FormData) {
+  const admin = await guard("notifications");
+  try {
+    const id = Number(formData.get("id") || 0);
+    const n = await prisma.notification.findUnique({ where: { id } });
+    if (!n) throw new Error("Notification not found");
+    if (n.emailed || n.whatsapp) throw new Error("Already delivered — use retry instead of cancelling");
+    await prisma.notification.delete({ where: { id } });
+    await recordAudit({ actor: admin.email, action: "notification.cancel", target: `notification #${id} (user #${n.userId})`, detail: n.title.slice(0, 120) });
+    setFlash(`Cancelled pending notification #${id}.`);
+  } catch (err) {
+    setFlash(err instanceof Error ? err.message : String(err), false);
+  }
+  revalidatePath("/admin");
+}
+
+// ---- Media orphan sweep (operations) ----------------------------------------
+//
+// The Media tab listing is the dry run; this action deletes every unclaimed
+// file of one media type. Bounded at MAX_SWEEP files per run and requires an
+// explicit confirmation checkbox.
+
+const MAX_SWEEP = 2000;
+
+function listFiles(root: string, relPrefix = ""): { name: string; rel: string }[] {
+  if (!fs.existsSync(root)) return [];
+  const out: { name: string; rel: string }[] = [];
+  for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+    const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+    if (e.isDirectory()) out.push(...listFiles(path.join(root, e.name), rel));
+    else if (e.isFile()) out.push({ name: e.name, rel });
+  }
+  return out;
+}
+
+export async function adminCleanOrphans(formData: FormData) {
+  const admin = await guard("media");
+  try {
+    if (formData.get("confirm") !== "on") throw new Error("Tick the confirmation box — this permanently deletes unclaimed files");
+    const kind = String(formData.get("kind") || "");
+    if (!["images", "leaflets", "manuals"].includes(kind)) throw new Error("Unknown media kind");
+    const root = path.join(dataDir(), kind);
+    const files = listFiles(root).slice(0, MAX_SWEEP);
+    let deleted = 0;
+    let bytes = 0;
+    for (const f of files) {
+      try {
+        let claimed: unknown = null;
+        if (kind === "images") {
+          claimed = await prisma.product.findFirst({ where: { storedImages: { contains: f.name } }, select: { erpNumber: true } });
+        } else if (kind === "leaflets") {
+          const cc = f.rel.split("/")[0];
+          if (!/^[A-Z]{2}$/.test(cc)) continue;
+          claimed = await prisma.leaflet.findFirst({ where: { flyerId: f.name.replace(/\.pdf$/, "") }, select: { id: true } });
+        } else {
+          const base = path.basename(f.rel);
+          claimed = await prisma.manual.findFirst({ where: { storedPath: { contains: base } }, select: { id: true } });
+        }
+        if (claimed) continue;
+        const p = path.resolve(root, f.rel);
+        if (!p.startsWith(root + path.sep)) continue;
+        bytes += fs.statSync(p).size;
+        fs.rmSync(p);
+        deleted++;
+        try {
+          if (fs.readdirSync(path.dirname(p)).length === 0) fs.rmdirSync(path.dirname(p));
+        } catch {
+          // folder not empty — fine
+        }
+      } catch {
+        // vanished mid-sweep — continue
+      }
+    }
+    await recordAudit({ actor: admin.email, action: "media.clean-orphans", target: kind, detail: `${deleted} file(s), ${(bytes / 1024 / 1024).toFixed(1)} MB freed` });
+    setFlash(`Orphan sweep (${kind}): deleted ${deleted} unclaimed file(s), ${(bytes / 1024 / 1024).toFixed(1)} MB freed.`);
+  } catch (err) {
+    setFlash(err instanceof Error ? err.message : String(err), false);
+  }
+  revalidatePath("/admin");
 }

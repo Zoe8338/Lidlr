@@ -4,6 +4,7 @@ import path from "node:path";
 import { prisma } from "./db.ts";
 import { IMAGE_HOST_SUFFIXES, safeFetch } from "./net.ts";
 import { COUNTRIES, type CountryConfig } from "./lidl/catalog.ts";
+import { enabledCountries } from "./countries.ts";
 
 const USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
 const ESI_OVERVIEW = "https://esi.leaflets.schwarz/overview";
@@ -327,7 +328,7 @@ export async function fetchLeaflets(
 ): Promise<LeafletSummary> {
   const downloadPdf = opts.downloadPdf ?? process.env.ARCHIVE_LEAFLET_PDF !== "0";
   const wanted = opts.countries?.map((c) => c.toUpperCase());
-  const countries = COUNTRIES.filter((c) => c.enabled && (!wanted || wanted.includes(c.code)));
+  const countries = (await enabledCountries()).filter((c) => !wanted || wanted.includes(c.code));
 
   let found = 0;
   let archived = 0;

@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { hit } from "@/lib/ratelimit";
 import { runCrawl, evaluateTrackings } from "@/lib/lidl/crawler";
 import { deliverPendingNotifications } from "@/lib/notify";
 import { fetchLeaflets, evaluateLeafletOffers } from "@/lib/leaflets";
@@ -18,9 +19,24 @@ function authorized(req: NextRequest): boolean {
   return timingSafeEqual(a, b);
 }
 
+// Alternative auth: an admin-created API key (Authorization: Bearer …) with the
+// "crawl" scope. Verified by SHA-256 hash lookup; rate-limited per key.
+async function apiKeyAuth(req: NextRequest): Promise<string | null> {
+  const auth = req.headers.get("authorization") || "";
+  const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  if (!m) return null;
+  const { verifyApiKey } = await import("@/lib/apikeys");
+  const key = await verifyApiKey(m[1].trim(), "crawl");
+  return key ? `key:${key.id}` : null;
+}
+
 export async function POST(req: NextRequest) {
-  if (!authorized(req)) {
+  const keyId = await apiKeyAuth(req);
+  if (!authorized(req) && !keyId) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  }
+  if (keyId && !hit(keyId, 10, 60_000).ok) {
+    return NextResponse.json({ error: "rate limited" }, { status: 429 });
   }
   let body: {
     countries?: string[];

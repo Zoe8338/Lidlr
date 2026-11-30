@@ -7,8 +7,8 @@ import { recordAudit } from "@/lib/audit";
 import { translateTitle, translateText, translationEnabled } from "@/lib/translate";
 import { setFlash } from "./flash";
 
-async function guard() {
-  return guardAdmin();
+function guard() {
+  return guardAdmin("products");
 }
 
 function clip(v: FormDataEntryValue | null, max = 4000): string | null {

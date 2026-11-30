@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import { BRANDS, COUNTRIES, inFamily, slugifyBrand, type CountryConfig } from "./catalog.ts";
+import { enabledCountries } from "../countries.ts";
 import { brandItems, type LidlItem } from "./client.ts";
 import { getFxRates, type FxRates } from "../fx.ts";
 
@@ -246,7 +247,7 @@ export async function runCrawl(opts: CrawlOptions = {}): Promise<CrawlSummary> {
   let items = 0;
   let truncated = 0;
 
-  const countriesToCrawl = COUNTRIES.filter((c) => c.enabled && (!opts.countries || opts.countries.map((x) => x.toUpperCase()).includes(c.code)));
+  const countriesToCrawl = (await enabledCountries()).filter((c) => !opts.countries || opts.countries.map((x) => x.toUpperCase()).includes(c.code));
   const brandsToCrawl = BRANDS.filter((b) => !opts.brands || opts.brands.includes(b.slug));
   const seen = new Set<string>();
 
