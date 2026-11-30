@@ -2,14 +2,12 @@
 
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/db";
-import { currentAdmin } from "@/lib/admin";
+import { guardAdmin } from "@/lib/admin";
 import { translateTitle, translateText, translationEnabled } from "@/lib/translate";
 import { setFlash } from "./flash";
 
 async function guard() {
-  const admin = await currentAdmin();
-  if (!admin) throw new Error("Forbidden — admin sign-in required");
-  return admin;
+  return guardAdmin();
 }
 
 function clip(v: FormDataEntryValue | null, max = 4000): string | null {

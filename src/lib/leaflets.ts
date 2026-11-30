@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { prisma } from "./db.ts";
+import { IMAGE_HOST_SUFFIXES, safeFetch } from "./net.ts";
 import { COUNTRIES, type CountryConfig } from "./lidl/catalog.ts";
 
 const USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
@@ -24,6 +25,15 @@ const LOCALE_FALLBACKS: Record<string, string[]> = {
 };
 
 const cardRe = /<a\s[^>]*class="flyer"[\s\S]*?<\/a>/g;
+
+// Hosts leaflet PDFs and covers are actually served from (Schwarz flyer CDN,
+// Lidl shop hosts). Anything else is rejected before the server connects.
+const EXTERNAL_PDF_HOSTS = [
+  ...IMAGE_HOST_SUFFIXES,
+  "leaflets.schwarz",
+  "schwarz",
+  ...((process.env.EXTRA_PDF_HOSTS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)),
+];
 
 function decodeEntities(s: string): string {
   return s
@@ -93,9 +103,16 @@ async function storePdf(
   pdfUrl: string,
 ): Promise<{ stored: boolean; sizeBytes: number | null; sha256: string | null }> {
   try {
-    const r = await fetch(pdfUrl, { headers: { "user-agent": USER_AGENT } });
-    if (!r.ok) return { stored: false, sizeBytes: null, sha256: null };
-    const buf = Buffer.from(await r.arrayBuffer());
+    // SSRF-guarded download: leaflet PDF URLs come from the Schwarz flyer API
+    // or admin input, so allowlist hosts, block private IPs, revalidate
+    // redirects and cap the streamed size.
+    const r = await safeFetch(pdfUrl, {
+      headers: { "user-agent": USER_AGENT },
+      timeoutMs: 90_000,
+      maxBytes: MAX_PDF_MB * 1024 * 1024,
+      hostSuffixes: EXTERNAL_PDF_HOSTS,
+    });
+    const buf = r.body;
     if (buf.subarray(0, 5).toString() !== "%PDF-") return { stored: false, sizeBytes: null, sha256: null };
     if (buf.length > MAX_PDF_MB * 1024 * 1024) return { stored: false, sizeBytes: buf.length, sha256: null };
     const sha = createHash("sha256").update(buf).digest("hex");

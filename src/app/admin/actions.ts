@@ -5,7 +5,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/db";
-import { currentAdmin } from "@/lib/admin";
+import { guardAdmin } from "@/lib/admin";
 import { setFlash } from "./flash";
 
 // Background job status, shown on the dashboard after it refreshes.
@@ -20,9 +20,7 @@ export type AdminJobStatus = {
 const g = globalThis as unknown as { __lidlrAdminJob?: AdminJobStatus | null };
 
 async function guard() {
-  const admin = await currentAdmin();
-  if (!admin) throw new Error("Forbidden — admin sign-in required");
-  return admin;
+  return guardAdmin();
 }
 
 function dataDir(): string {
@@ -34,6 +32,12 @@ function parseDate(raw: FormDataEntryValue | null): Date | null {
   if (!s) return null;
   const d = new Date(s);
   return isNaN(d.getTime()) ? null : d;
+}
+
+// One active background job at a time (resource limit); returns false and
+// leaves the current status untouched if a job is still running.
+function jobBusy(): boolean {
+  return !!g.__lidlrAdminJob && !g.__lidlrAdminJob.finishedAt;
 }
 
 async function runJob(name: string, fn: () => Promise<string>) {
@@ -60,10 +64,21 @@ async function runJob(name: string, fn: () => Promise<string>) {
 }
 
 export async function adminRunJob(formData: FormData) {
+  try {
+    await runAdminJob(formData);
+  } catch (err) {
+    setFlash(err instanceof Error ? err.message : String(err), false);
+  }
+  revalidatePath("/admin");
+}
+
+async function runAdminJob(formData: FormData) {
   await guard();
+  if (jobBusy()) throw new Error("A background job is already running — wait for it to finish");
   const job = String(formData.get("job") || "");
   const cc = String(formData.get("cc") || "").trim().toUpperCase() || null;
-  const max = Number(formData.get("max") || 0) || undefined;
+  const maxRaw = Number(formData.get("max") || 0);
+  const max = Number.isFinite(maxRaw) && maxRaw > 0 ? Math.min(maxRaw, 10000) : undefined;
 
   const { runCrawl } = await import("@/lib/lidl/crawler");
   const { fetchLeaflets, evaluateLeafletOffers } = await import("@/lib/leaflets");
@@ -188,27 +203,30 @@ async function storePdfBuffer(cc: string, flyerId: string, buf: Buffer): Promise
 // Downloads a PDF from a pasted link (same headers the leaflet crawler uses
 // so Lidl's CDN serves it). Used by the admin PDF control as an alternative
 // to browser uploads, which choke on multi-MB bodies behind reverse proxies.
+// Admin-only, but still SSRF-guarded: HTTPS-only, host allowlist (extensible
+// via EXTRA_PDF_HOSTS), private-IP/DNS rejection, redirect revalidation and a
+// streamed size cap.
 const PDF_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
 async function downloadPdfFromUrl(url: string): Promise<Buffer> {
-  let u: URL;
+  const { safeFetch, SafeFetchError, IMAGE_HOST_SUFFIXES } = await import("@/lib/net");
+  let r;
   try {
-    u = new URL(url);
-  } catch {
-    throw new Error("That PDF link is not a valid URL");
-  }
-  if (!/^https?:$/.test(u.protocol)) throw new Error("PDF link must start with http:// or https://");
-  let r: Response;
-  try {
-    r = await fetch(u, {
+    r = await safeFetch(url, {
       headers: { "user-agent": PDF_UA, accept: "application/pdf,*/*" },
-      redirect: "follow",
-      signal: AbortSignal.timeout(90_000),
+      timeoutMs: 90_000,
+      maxBytes: maxPdfMb() * 1024 * 1024,
+      hostSuffixes: [
+        ...IMAGE_HOST_SUFFIXES,
+        "leaflets.schwarz",
+        "schwarz",
+        ...(process.env.EXTRA_PDF_HOSTS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
+      ],
     });
-  } catch {
-    throw new Error("Could not reach that PDF link (network error or timeout)");
+  } catch (e) {
+    if (e instanceof SafeFetchError && e.message === "HTTP 404") throw new Error("PDF link answered HTTP 404 — check the link is public/direct");
+    throw new Error("Could not reach that PDF link (blocked, network error or timeout)");
   }
-  if (!r.ok) throw new Error(`PDF link answered HTTP ${r.status} — check the link is public/direct`);
-  const buf = Buffer.from(await r.arrayBuffer());
+  const buf = r.body;
   if (buf.subarray(0, 5).toString() !== "%PDF-") throw new Error("That link did not return a PDF (missing %PDF- header)");
   if (buf.length > maxPdfMb() * 1024 * 1024) throw new Error(`PDF larger than ${maxPdfMb()} MB`);
   return buf;

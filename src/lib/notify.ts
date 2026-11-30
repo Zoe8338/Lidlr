@@ -1,4 +1,5 @@
 import { prisma } from "./db.ts";
+import { decryptSecret } from "./auth.ts";
 import { sendMail } from "./mail.ts";
 import { siteUrl } from "./site.ts";
 
@@ -38,10 +39,11 @@ export async function deliverPendingNotifications(): Promise<{ sent: number; fai
         notifHtml(n.title, n.message, link),
       );
     }
-    if (n.viaWhatsapp && n.user.notifyWhatsapp && n.user.whatsappPhone && n.user.whatsappKey) {
+    const whatsappKey = decryptSecret(n.user.whatsappKey);
+    if (n.viaWhatsapp && n.user.notifyWhatsapp && n.user.whatsappPhone && whatsappKey) {
       delivery.whatsapp = await sendWhatsapp(
         n.user.whatsappPhone,
-        n.user.whatsappKey,
+        whatsappKey,
         `Lidlr: ${n.title}\n${n.message}`,
       );
     }

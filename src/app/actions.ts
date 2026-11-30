@@ -2,33 +2,18 @@
 
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
-import { headers, cookies } from "next/headers";
+import { headers } from "next/headers";
 import { prisma } from "@/lib/db";
-import { currentUser, endSession, issueLoginCode, startSession, verifyLoginCode } from "@/lib/auth";
+import { currentUser, encryptSecret, endSession, issueLoginCode, revokeAllSessions, startSession, verifyLoginCode } from "@/lib/auth";
 import { sendLoginCode } from "@/lib/mail";
+import { clientIpFromHeaders, hit } from "@/lib/ratelimit";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-
-const LOGIN_WINDOW_MS = 15 * 60 * 1000;
-const LOGIN_MAX_PER_EMAIL = 5;
-const LOGIN_MAX_PER_IP = 20;
-const loginAttempts = new Map<string, number[]>();
-
-function loginRateLimited(key: string, max: number): boolean {
-  const now = Date.now();
-  const recent = (loginAttempts.get(key) ?? []).filter((t) => now - t < LOGIN_WINDOW_MS);
-  recent.push(now);
-  loginAttempts.set(key, recent);
-  if (loginAttempts.size > 5000) {
-    for (const [k, v] of loginAttempts) {
-      if (!v.some((t) => now - t < LOGIN_WINDOW_MS)) loginAttempts.delete(k);
-    }
-  }
-  return recent.length > max;
-}
+const CODE_RE = /^\d{8}$/;
+const PHONE_RE = /^\+[1-9]\d{6,14}$/;
 
 async function clientIp(): Promise<string> {
-  return (await headers()).get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+  return clientIpFromHeaders(await headers());
 }
 
 function safeNext(raw: string | null | undefined): string | null {
@@ -37,12 +22,12 @@ function safeNext(raw: string | null | undefined): string | null {
 }
 
 export async function requestLogin(formData: FormData) {
-  const email = String(formData.get("email") || "").trim().toLowerCase();
+  const email = String(formData.get("email") || "").trim().toLowerCase().slice(0, 254);
   const next = safeNext(String(formData.get("next") || ""));
-  if (!EMAIL_RE.test(email) || email.length > 254) {
+  if (!EMAIL_RE.test(email) || /[\x00-\x1f\x7f]/.test(email)) {
     redirect(`/login?error=email${next ? `&next=${encodeURIComponent(next)}` : ""}`);
   }
-  if (loginRateLimited(`email:${email}`, LOGIN_MAX_PER_EMAIL) || loginRateLimited(`ip:${await clientIp()}`, LOGIN_MAX_PER_IP)) {
+  if (!hit(`login:req:email:${email}`, 3, 15 * 60_000).ok || !hit(`login:req:ip:${await clientIp()}`, 10, 15 * 60_000).ok) {
     redirect(`/login?error=rate${next ? `&next=${encodeURIComponent(next)}` : ""}`);
   }
   const code = await issueLoginCode(email);
@@ -56,11 +41,14 @@ export async function requestLogin(formData: FormData) {
 }
 
 export async function confirmLogin(formData: FormData) {
-  const email = String(formData.get("email") || "").trim().toLowerCase();
-  const code = String(formData.get("code") || "");
+  const email = String(formData.get("email") || "").trim().toLowerCase().slice(0, 254);
+  const code = String(formData.get("code") || "").trim();
   const next = safeNext(String(formData.get("next") || ""));
-  if (!EMAIL_RE.test(email) || !code) {
+  if (!EMAIL_RE.test(email) || !CODE_RE.test(code)) {
     redirect(`/login/verify?email=${encodeURIComponent(email)}&error=invalid`);
+  }
+  if (!hit(`login:verify:ip:${await clientIp()}`, 20, 15 * 60_000).ok || !hit(`login:verify:email:${email}`, 5, 15 * 60_000).ok) {
+    redirect(`/login?error=rate`);
   }
   const userId = await verifyLoginCode(email, code);
   if (!userId) {
@@ -81,6 +69,7 @@ function triState(raw: string): boolean | null {
 export async function saveTracking(formData: FormData) {
   const user = await currentUser();
   if (!user) throw new Error("Sign in required");
+  if (!hit(`track:save:${user.id}`, 20, 60_000).ok) throw new Error("Too many changes — try again in a minute");
   const erp = String(formData.get("erp") || "");
   const product = await prisma.product.findUnique({ where: { erpNumber: erp }, select: { erpNumber: true } });
   if (!product) throw new Error("Unknown product");
@@ -121,6 +110,7 @@ export async function logout() {
 export async function toggleTrack(formData: FormData) {
   const user = await currentUser();
   if (!user) throw new Error("Sign in to track products");
+  if (!hit(`track:toggle:${user.id}`, 20, 60_000).ok) throw new Error("Too many changes — try again in a minute");
   const erp = String(formData.get("erp") || "");
   const product = await prisma.product.findUnique({ where: { erpNumber: erp } });
   if (!product) throw new Error("Unknown product");
@@ -156,16 +146,24 @@ export async function saveNotifSettings(formData: FormData) {
   const user = await currentUser();
   if (!user) throw new Error("Sign in required");
   const notifyEmail = formData.get("notifyEmail") === "on";
-  const rawPhone = String(formData.get("whatsappPhone") || "").trim().replace(/[^+\d]/g, "");
-  const whatsappKey = String(formData.get("whatsappKey") || "").trim();
-  const notifyWhatsapp = !!rawPhone && !!whatsappKey;
+  const rawPhone = String(formData.get("whatsappPhone") || "").trim().replace(/[\s()-]/g, "");
+  if (rawPhone && !PHONE_RE.test(rawPhone)) throw new Error("WhatsApp number must be in international format, e.g. +351912345678");
+  const rawKey = String(formData.get("whatsappKey") || "").trim().slice(0, 200);
+  if (/[\x00-\x1f\x7f]/.test(rawKey)) throw new Error("Invalid WhatsApp key");
+  const notifyWhatsapp = !!rawPhone && (!!rawKey || !!user.whatsappKey);
   await prisma.user.update({
     where: { id: user.id },
     data: {
       notifyEmail,
       notifyWhatsapp,
       whatsappPhone: rawPhone || null,
-      whatsappKey: whatsappKey || user.whatsappKey,
+      whatsappKey: rawKey
+        ? encryptSecret(rawKey)
+        : user.whatsappKey && user.whatsappKey.startsWith("v1:")
+          ? user.whatsappKey
+          : user.whatsappKey
+            ? encryptSecret(user.whatsappKey)
+            : null,
     },
   });
   revalidatePath("/alerts");
@@ -174,14 +172,15 @@ export async function saveNotifSettings(formData: FormData) {
 export async function deleteAccount() {
   const user = await currentUser();
   if (!user) throw new Error("Sign in required");
+  await revokeAllSessions(user.id);
   await prisma.user.delete({ where: { id: user.id } });
   await endSession();
   redirect("/");
 }
 
 export async function fetchLeafletsAction() {
-  const { currentAdmin } = await import("@/lib/admin");
-  if (!(await currentAdmin())) throw new Error("Admin sign-in required");
+  const { guardAdmin } = await import("@/lib/admin");
+  await guardAdmin();
   const { fetchLeaflets } = await import("@/lib/leaflets");
   await fetchLeaflets();
   revalidatePath("/archive");

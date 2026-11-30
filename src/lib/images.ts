@@ -2,14 +2,19 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { prisma } from "./db.ts";
+import { IMAGE_HOST_SUFFIXES, safeFetch } from "./net.ts";
 
 // Product images are archived into DATA_DIR/images and served from the app
 // (e.g. /api/images/<sha256>.jpeg) so they survive Lidl deleting products.
 // Filenames are derived from the original URL: the first version ever fetched
 // is kept — exactly the archival behaviour we want.
 
-export const IMAGE_HOST_OK =
-  /(^|\.)(lidl|schwarz|sit-connect)(\.[a-z.]+)?$/i;
+// Exact-suffix allowlist (lidl.<cc-tld> + sit-connect.com). The previous loose
+// regex accepted look-alike hosts such as lidl.evil.com.
+export const IMAGE_HOST_OK = new RegExp(
+  `(^|\\.)(${IMAGE_HOST_SUFFIXES.map((s) => s.replace(/\./g, "\\.")).join("|")})$`,
+  "i",
+);
 
 const MAX_MB = Number(process.env.IMAGE_MAX_PDF_MB || 15) * 1024 * 1024;
 
@@ -50,12 +55,13 @@ export async function archiveImage(url: string): Promise<string | null> {
   const file = path.join(imagesDir(), name);
   if (existsSync(file)) return name;
   try {
-    const r = await fetch(url, {
+    const r = await safeFetch(url, {
       headers: { "user-agent": "Mozilla/5.0 (compatible; Lidlr/1.0)" },
-      signal: AbortSignal.timeout(20000),
+      timeoutMs: 20000,
+      maxBytes: MAX_MB,
+      hostSuffixes: IMAGE_HOST_SUFFIXES,
     });
-    if (!r.ok) return null;
-    const buf = Buffer.from(await r.arrayBuffer());
+    const buf = r.body;
     if (!buf.length || buf.length > MAX_MB) return null;
     mkdirSync(imagesDir(), { recursive: true });
     writeFileSync(file, buf);

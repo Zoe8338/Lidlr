@@ -37,8 +37,8 @@ type Sp = Record<string, string | string[] | undefined>;
 
 export default async function Products({ searchParams }: { searchParams: Promise<Sp> }) {
   const sp = await searchParams;
-  const q = one(sp, "q")?.trim();
-  const code = one(sp, "code")?.trim();
+  const q = one(sp, "q")?.trim().slice(0, 120);
+  const code = one(sp, "code")?.trim().slice(0, 20);
   const brands = many(sp, "brand");
   const subline = one(sp, "subline")?.trim() ?? "";
   const cats = many(sp, "cat");

@@ -17,7 +17,7 @@ export default async function VerifyPage({
     <div style={{ maxWidth: 460, margin: "40px auto" }}>
       <h1>Enter your code</h1>
       <p style={{ color: "var(--muted)" }}>
-        We emailed a 6-digit code{email ? ` for ${email}` : ""}. It is valid for 15 minutes.
+        We emailed an 8-digit code{email ? ` for ${email}` : ""}. It is valid for 10 minutes.
       </p>
 
       {invalid ? (
@@ -34,8 +34,8 @@ export default async function VerifyPage({
           required
           inputMode="numeric"
           pattern="[0-9]*"
-          maxLength={6}
-          placeholder="6-digit code"
+          maxLength={8}
+          placeholder="8-digit code"
           style={{ letterSpacing: 6, fontSize: 20 }}
         />
         <button type="submit">Sign in</button>
