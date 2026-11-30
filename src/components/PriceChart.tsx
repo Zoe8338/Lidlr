@@ -38,8 +38,15 @@ function ChartSvg({
   const usable = batches.filter((b) => b.pts.length >= 1);
   if (!usable.length) return null;
   const all = usable.flatMap((b) => b.pts.map((p) => p.v));
-  const min = Math.min(...all);
-  const max = Math.max(...all);
+  const dataMin = Math.min(...all);
+  const dataMax = Math.max(...all);
+  // Never auto-scale a (near-)flat series to the full chart height: a tiny
+  // wobble (e.g. same-day snapshots differing only by the FX rate) would
+  // render as a full-scale spike and every axis label would round to the
+  // same value. Pad the domain around the data instead.
+  const padY = Math.max((dataMax - dataMin) * 0.15, Math.abs(dataMax) * 0.05, 0.01);
+  const min = Math.max(0, dataMin - padY);
+  const max = dataMax + padY;
   const span = max - min || 1;
   let t0 = Math.min(...usable.map((b) => b.pts[0].t.getTime()));
   let t1 = Math.max(...usable.map((b) => b.pts[b.pts.length - 1].t.getTime()));
