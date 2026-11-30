@@ -17,7 +17,7 @@ politeness delay in place, and don't hammer the shops.
 - Prisma + SQLite (single-file DB, swap to Postgres by changing `prisma/schema.prisma` datasource)
 - Crawler uses Lidl's public storefront search API (`/q/api/search`) with a per-country assortment/locale —
   no private APIs, no scraping of disallowed paths (robots.txt is respected; search HTML pages are never hit)
-- Built-in scheduler (in-process): **daily crawl per country at that shop's local 02:00**
+- Built-in scheduler (in-process): **daily crawl per country at that shop's local 05:00**
   (staggered, no cron dependency), plus a full pass and leaflet fetch at container start;
   notification evaluation + delivery after every crawl, leaflet offers once a day
 
@@ -59,7 +59,7 @@ docker compose up -d --build
 
 That's it: builds the image, syncs the SQLite schema, starts the app on
 http://localhost:3000 with the built-in scheduler running (boot crawl pass,
-then daily 02:00-local crawls per country), and keeps the database in the
+then daily 05:00-local crawls per country), and keeps the database in the
 `lidlr-data` volume (survives rebuilds and restarts).
 
 Seed some data from the container:
@@ -116,13 +116,13 @@ process — no external cron needed:
   country × brand, then tracking evaluation → notification delivery → leaflet
   fetch → leaflet-offer evaluation → delivery → manuals + descriptions pass.
 - **Every 10 minutes** it checks each enabled country's **local time**; once a
-  shop's local clock has passed 02:00 (`CRAWL_HOUR`, default 2) and it wasn't
+  shop's local clock has passed 05:00 (`CRAWL_HOUR`, default 5) and it wasn't
   crawled in the last 22 h, that country is crawled — countries stay due until
   they've actually been crawled, so a heavy night (13+ countries share CET)
   drains over successive ticks (max 4 per tick, ~70 min) instead of being
   skipped. After each country's crawl: tracking evaluation + notification
   delivery + a capped manuals pass. So every country gets a fresh **daily**
-  crawl at 02:00 *its* time (covering the Monday and Friday drops).
+  crawl at 05:00 *its* time (covering the Monday and Friday drops).
 - **Leaflets** are refreshed per country **right after that country's crawl**
   (at most every 12 h, `LEAFLET_INTERVAL_MS`), so a new weekly flyer is in the
   archive within a few hours of appearing; a global fallback refresh runs every
@@ -544,7 +544,7 @@ announced offers — all tabs filtered to tracked own-brands.
 Many products (mostly tools: Parkside, Silvercrest, …) have official manuals on their Lidl product
 page ("Anleitungen & Downloads", served from `manuals.sit-connect.com`). Lidlr archives them:
 
-- The pass **runs automatically after every crawl** (i.e. daily, right after the 02:00-local
+- The pass **runs automatically after every crawl** (i.e. daily, right after the 05:00-local
   per-country crawls), visiting unchecked products' pages, extracting every PDF download with
   its language, and storing a **sha256-deduped copy in `data/manuals/`** (max
   `MANUAL_MAX_PER_PRODUCT` per product, `MANUAL_MAX_PDF_MB` cap). `MANUAL_FETCH_PER_RUN`

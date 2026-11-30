@@ -9,7 +9,7 @@ import { reconcileTranslations } from "./reconcile.ts";
 import { backfillTitles } from "./backfill.ts";
 
 const TICK_MS = 10 * 60 * 1000;
-const CRAWL_HOUR = Number(process.env.CRAWL_HOUR || 2); // local time of each shop
+const CRAWL_HOUR = Number(process.env.CRAWL_HOUR || 5); // local time of each shop
 const MIN_GAP_MS = 22 * 3600 * 1000;
 const LEAFLET_INTERVAL_MS = Number(process.env.LEAFLET_INTERVAL_MS || 12 * 3600 * 1000);
 const RECONCILE_INTERVAL_MS = Number(process.env.RECONCILE_INTERVAL_MS || 24 * 3600 * 1000);
@@ -87,7 +87,7 @@ async function tick() {
     // daily crawl per country once the shop's local time has reached CRAWL_HOUR.
     // "hour >= CRAWL_HOUR" keeps every country eligible until it has actually been
     // crawled, so a heavy night (13+ countries share CET) drains over successive
-    // ticks (max 4 per tick) instead of being skipped after the 02:00-02:09 window.
+    // ticks (max 4 per tick) instead of being skipped after the 05:00-05:09 window.
     const enabled = await enabledCountries();
     const due = enabled.filter(
       (c) =>
