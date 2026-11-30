@@ -58,6 +58,25 @@ function fmtGB(bytes: number): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
+// Node's fetch reports every connection-level failure as the generic
+// "fetch failed"; the actual reason (DNS, refused, timeout) sits in
+// error.cause. Surface it so the admin sees what to fix.
+function fetchErrText(e: unknown): string {
+  const parts: string[] = [];
+  if (e instanceof Error) {
+    parts.push(e.message);
+    const cause = (e as Error & { cause?: unknown }).cause;
+    if (cause instanceof Error) {
+      parts.push(cause.message);
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (code) parts.push(code);
+    } else if (cause) {
+      parts.push(String(cause));
+    }
+  }
+  return (parts.filter(Boolean).join(" — ") || "unreachable").slice(0, 160);
+}
+
 async function dbCheck(): Promise<HealthCheck> {
   try {
     await prisma.$queryRaw`SELECT 1`;
@@ -103,10 +122,11 @@ async function translateCheck(): Promise<HealthCheck> {
       body: JSON.stringify({ q: "test", source: "auto", target: process.env.TRANSLATE_TARGET || "en", format: "text" }),
       signal: AbortSignal.timeout(8000),
     });
-    if (r.ok) return { key: "translate", label: "Translation sidecar", state: "ok", detail: "answered a test request" };
-    return { key: "translate", label: "Translation sidecar", state: "fail", detail: `HTTP ${r.status}` };
+    if (r.ok) return { key: "translate", label: "Translation sidecar", state: "ok", detail: `answered a test request (${base})` };
+    if (r.status === 503) return { key: "translate", label: "Translation sidecar", state: "warn", detail: `reachable but still loading models (HTTP 503) — retry in a few minutes` };
+    return { key: "translate", label: "Translation sidecar", state: "fail", detail: `HTTP ${r.status} from ${base}` };
   } catch (e) {
-    return { key: "translate", label: "Translation sidecar", state: "fail", detail: e instanceof Error ? e.message.slice(0, 120) : "unreachable" };
+    return { key: "translate", label: "Translation sidecar", state: "fail", detail: `${fetchErrText(e)} — ${base} unreachable; is the lidlr-translate container up?` };
   }
 }
 
