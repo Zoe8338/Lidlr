@@ -9,7 +9,7 @@ const COOKIE = "lidlr_session";
 const SESSION_IDLE_MS = Number(process.env.SESSION_IDLE_HOURS || 24) * 3600 * 1000;
 const SESSION_ABS_MS = Number(process.env.SESSION_ABS_DAYS || 7) * 24 * 3600 * 1000;
 const CODE_TTL_MS = 10 * 60 * 1000;
-const MAXCodeAttempts = 5;
+const MAX_CODE_ATTEMPTS = 5;
 const CODE_LENGTH = 8;
 
 let cachedSecret: Buffer | null = null;
@@ -63,7 +63,7 @@ export async function verifyLoginCode(email: string, code: string): Promise<numb
     where: { userId: user.id, usedAt: null, expiresAt: { gt: new Date() } },
     orderBy: { id: "desc" },
   });
-  if (!token || token.attempts >= MAXCodeAttempts) return null;
+  if (!token || token.attempts >= MAX_CODE_ATTEMPTS) return null;
   const expected = Buffer.from(token.codeHash, "hex");
   const given = Buffer.from(hashCode(code), "hex");
   if (expected.length !== given.length || !timingSafeEqual(expected, given)) {
@@ -74,7 +74,7 @@ export async function verifyLoginCode(email: string, code: string): Promise<numb
     return null;
   }
   const consumed = await prisma.loginToken.updateMany({
-    where: { id: token.id, usedAt: null, attempts: { lt: MAXCodeAttempts } },
+    where: { id: token.id, usedAt: null, attempts: { lt: MAX_CODE_ATTEMPTS } },
     data: { usedAt: new Date() },
   });
   if (consumed.count === 0) return null;
