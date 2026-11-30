@@ -14,8 +14,8 @@ from argostranslate import translate, package
 
 LANGS = [l.strip().lower() for l in os.getenv("ARGOS_LANGS", "en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da").split(",") if l.strip()]
 DL_LOCK = threading.Lock()  # between threads of this worker process
-# uvicorn runs several worker processes; keep them from downloading the same
-# package concurrently via a file lock next to the model storage
+# uvicorn runs a single worker; keep downloads serialized anyway in case
+# package downloads race in future multi-worker setups via a file lock
 INSTALL_LOCK_PATH = os.path.join(os.path.expanduser("~"), ".argos-install.lock")
 _installed: set[str] = set()
 
@@ -104,6 +104,11 @@ def detect(text: str) -> str | None:
         return None
 
 
+def get_pipeline(src: str, tgt: str):
+    """Loaded src->tgt pipeline (raises if the pair is not installed)."""
+    return translate.get_translation_from_codes(src, tgt)
+
+
 def pick_pipeline(src: str, text: str, tgt: str):
     """Return a loaded pipeline src->tgt; for 'auto', detect the language and
     fall back to trying installed pipelines (best-effort detection for short
@@ -111,11 +116,17 @@ def pick_pipeline(src: str, text: str, tgt: str):
     if src != "auto":
         if not ensure_pair(src, tgt):
             return None
-        return translate.get_translation(src, tgt)
+        try:
+            return get_pipeline(src, tgt)
+        except Exception:
+            return None
 
     code = detect(text)
     if code and code != tgt and ensure_pair(code, tgt):
-        tr = translate.get_translation(code, tgt)
+        try:
+            tr = get_pipeline(code, tgt)
+        except Exception:
+            tr = None
         if tr:
             return tr
     # fallback: try the installed X->tgt pipelines (alphabetical, deterministic)
@@ -123,7 +134,10 @@ def pick_pipeline(src: str, text: str, tgt: str):
         if lang == tgt:
             continue
         if ensure_pair(lang, tgt):
-            tr = translate.get_translation(lang, tgt)
+            try:
+                tr = get_pipeline(lang, tgt)
+            except Exception:
+                tr = None
             if tr:
                 return tr
     return None
