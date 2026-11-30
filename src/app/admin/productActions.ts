@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/db";
 import { guardAdmin } from "@/lib/admin";
+import { recordAudit } from "@/lib/audit";
 import { translateTitle, translateText, translationEnabled } from "@/lib/translate";
 import { setFlash } from "./flash";
 
@@ -89,17 +90,27 @@ export async function adminResetTranslations(formData: FormData) {
 }
 
 export async function adminDeleteProduct(formData: FormData) {
-  await guard();
+  const admin = await guard();
   const erp = String(formData.get("erp") || "").trim();
   const p = await prisma.product.findUnique({ where: { erpNumber: erp }, select: { erpNumber: true } });
   if (!p) throw new Error("Unknown product");
-  // FK-safe order, same as scripts/prune.mjs
-  await prisma.snapshot.deleteMany({ where: { listing: { erpNumber: erp } } });
-  await prisma.listing.deleteMany({ where: { erpNumber: erp } });
-  await prisma.tracking.deleteMany({ where: { erpNumber: erp } });
-  await prisma.notification.deleteMany({ where: { erpNumber: erp } });
-  await prisma.manual.deleteMany({ where: { erpNumber: erp } });
-  await prisma.product.delete({ where: { erpNumber: erp } });
+  // FK-safe order, same as scripts/prune.mjs — transactional so a failure
+  // never leaves the product half-deleted
+  const counts = await prisma.$transaction(async (tx) => {
+    const snapshots = await tx.snapshot.deleteMany({ where: { listing: { erpNumber: erp } } });
+    const listings = await tx.listing.deleteMany({ where: { erpNumber: erp } });
+    const trackings = await tx.tracking.deleteMany({ where: { erpNumber: erp } });
+    const notifications = await tx.notification.deleteMany({ where: { erpNumber: erp } });
+    const manuals = await tx.manual.deleteMany({ where: { erpNumber: erp } });
+    await tx.product.delete({ where: { erpNumber: erp } });
+    return { snapshots: snapshots.count, listings: listings.count, trackings: trackings.count, notifications: notifications.count, manuals: manuals.count };
+  });
+  await recordAudit({
+    actor: admin.email,
+    action: "product.delete",
+    target: erp,
+    detail: `${counts.listings} listings, ${counts.snapshots} snapshots, ${counts.trackings} trackings, ${counts.notifications} notifications, ${counts.manuals} manuals removed`,
+  });
   setFlash(`Deleted product ${erp} (with its listings, snapshots, trackings, notifications and manuals).`);
   revalidatePath("/admin");
   revalidatePath("/products");

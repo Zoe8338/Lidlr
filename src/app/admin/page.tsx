@@ -8,7 +8,9 @@ import { currentUser } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 import { currentAdmin } from "@/lib/admin";
 import { COUNTRIES } from "@/lib/lidl/catalog";
-import { countryFlag, fmtDate } from "@/lib/format";
+import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
+import { systemHealth, type HealthCheck } from "@/lib/health";
+import { recentJobRuns } from "@/lib/jobs";
 import {
   adminCreateLeaflet,
   adminDeleteLeaflet,
@@ -41,6 +43,7 @@ const TABS = [
   ["leaflets", "Leaflets"],
   ["products", "Products"],
   ["media", "Media"],
+  ["audit", "Audit"],
 ] as const;
 
 const COUNTRIES_CODES = COUNTRIES.filter((c) => c.enabled).map((c) => c.code);
@@ -67,28 +70,83 @@ function Tabs({ active }: { active: string }) {
 }
 
 // Action results + background-job status as toasts at the top of the site,
-// each disappearing by itself after 10 seconds.
-function AdminToasts() {
+// each disappearing by itself after 10 seconds. Job status comes from the
+// durable JobRun table, so it survives restarts.
+async function AdminToasts() {
   const items: ToastItem[] = [];
   const flash = readFlash();
   if (flash) {
     items.push({ id: "flash", ok: flash.ok, title: flash.ok ? "✓ Done" : "✗ Failed", detail: flash.message });
   }
-  const job = readJobStatus();
+  const job = await readJobStatus();
   if (job) {
-    const running = !job.finishedAt;
+    const running = job.status === "running";
     items.push({
       id: "job",
-      ok: running ? true : job.ok !== false,
-      title: running ? `Running: ${job.name}` : job.ok ? `Finished: ${job.name}` : `Failed: ${job.name}`,
-      detail: [job.detail, running ? `started ${fmtDate(job.startedAt)} — refresh for updates` : `finished ${fmtDate(job.finishedAt!)}`].filter(Boolean).join("\n"),
+      ok: running ? true : job.status === "succeeded",
+      title: running ? `Running: ${job.name}` : job.status === "succeeded" ? `Finished: ${job.name}` : `Failed: ${job.name}`,
+      detail: [
+        job.detail || job.error,
+        running ? `started ${fmtDate(job.startedAt)} — refresh for updates` : job.finishedAt ? `finished ${fmtDate(job.finishedAt)}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n"),
     });
   }
   return <ToastStack items={items} />;
 }
 
+const HEALTH_COLORS: Record<HealthCheck["state"], string> = {
+  ok: "#1a7f37",
+  warn: "#b58105",
+  fail: "crimson",
+  unknown: "#6b7280",
+};
+
+function HealthPanel({ checks }: { checks: HealthCheck[] }) {
+  return (
+    <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))" }}>
+      {checks.map((c) => (
+        <div key={c.key} className="card" style={{ padding: 14 }}>
+          <div className="title">
+            <span style={{ color: HEALTH_COLORS[c.state] }}>●</span> {c.label}
+          </div>
+          <div className="meta" style={{ textTransform: "capitalize" }}>
+            {c.state}
+          </div>
+          <div className="meta">{c.detail}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function JobRunsTable({ runs }: { runs: Awaited<ReturnType<typeof recentJobRuns>> }) {
+  if (!runs.length) return <div className="meta">No jobs have run yet.</div>;
+  return (
+    <div style={{ display: "grid", gap: 8 }}>
+      {runs.map((r) => (
+        <div key={r.id} className="card" style={{ padding: "10px 14px", display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
+          <strong>{r.name}</strong>
+          <span className="badge" style={{ color: r.status === "failed" ? "crimson" : r.status === "succeeded" ? "#1a7f37" : undefined }}>
+            {r.stale ? "stale" : r.status}
+          </span>
+          <span className="meta">by {r.requestedBy ?? "—"}</span>
+          <span className="meta">started {fmtDateTime(r.startedAt)}</span>
+          {r.finishedAt ? <span className="meta">finished {fmtDateTime(r.finishedAt)}</span> : <span className="meta">running…</span>}
+          {r.detail || r.error ? (
+            <code className="meta" style={{ flex: "1 1 100%", wordBreak: "break-all", whiteSpace: "pre-wrap" }}>
+              {(r.detail || r.error)?.slice(0, 400)}
+            </code>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 async function Overview() {
-  const [products, noTitle, noDesc, leaflets, offers, users, trackings, countryRows] = await Promise.all([
+  const [products, noTitle, noDesc, leaflets, offers, users, trackings, countryRows, health, runs] = await Promise.all([
     prisma.product.count(),
     prisma.product.count({ where: { titleEn: null } }),
     prisma.product.count({ where: { description: null } }),
@@ -97,6 +155,8 @@ async function Overview() {
     prisma.user.count(),
     prisma.tracking.count(),
     prisma.country.findMany(),
+    systemHealth(),
+    recentJobRuns(8),
   ]);
   const stateByCode = new Map(countryRows.map((c) => [c.code, c]));
   return (
@@ -117,6 +177,10 @@ async function Overview() {
           </div>
         ))}
       </div>
+      <h2 style={{ marginTop: 24 }}>System health</h2>
+      <HealthPanel checks={health} />
+      <h2 style={{ marginTop: 24 }}>Recent background jobs</h2>
+      <JobRunsTable runs={runs} />
       <h2 style={{ marginTop: 24 }}>Crawler state per country</h2>
       <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))" }}>
         {COUNTRIES.filter((c) => c.enabled).map((c) => {
@@ -137,7 +201,8 @@ async function Overview() {
   );
 }
 
-function Jobs() {
+async function Jobs() {
+  const runs = await recentJobRuns(15);
   const countrySelect = (
     <select name="cc" defaultValue="PT" className="input">
       {COUNTRIES_CODES.map((c) => (
@@ -148,12 +213,20 @@ function Jobs() {
   const limitInput = (placeholder: string) => (
     <input className="input" name="max" type="number" placeholder={placeholder} min={1} />
   );
+  const confirmBox = (
+    <label className="check">
+      <input type="checkbox" name="confirm" required />
+      I understand this job touches every enabled country
+    </label>
+  );
   return (
+    <>
     <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))" }}>
       <form action={adminRunJob} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
         <input type="hidden" name="job" value="crawl-all" />
         <strong>Crawl all storefronts</strong>
         <span className="meta">Full crawl of every enabled country (leaflets are fetched separately or by the scheduler).</span>
+        {confirmBox}
         <button className="button" type="submit">Start crawl (all)</button>
       </form>
       <form action={adminRunJob} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
@@ -166,6 +239,7 @@ function Jobs() {
         <input type="hidden" name="job" value="leaflets-all" />
         <strong>Fetch leaflets — all countries</strong>
         <span className="meta">Discover + archive new leaflet PDFs for every storefront.</span>
+        {confirmBox}
         <button className="button" type="submit">Fetch leaflets (all)</button>
       </form>
       <form action={adminRunJob} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
@@ -223,9 +297,14 @@ function Jobs() {
           <input type="checkbox" name="createMissing" />
           create missing products (shells keyed <code>IAN-&lt;ian&gt;</code>)
         </label>
+        {confirmBox}
         <button className="button" type="submit">Start ParkPrice import</button>
       </form>
     </div>
+    <h2 style={{ marginTop: 24 }}>Job history</h2>
+    <p className="meta">Durable record of every admin job run — survives restarts. Scheduled crawls are recorded per country on the Overview tab.</p>
+    <JobRunsTable runs={runs} />
+    </>
   );
 }
 
@@ -711,6 +790,50 @@ async function Products({ q }: { q: string }) {
   );
 }
 
+// ---- Audit tab --------------------------------------------------------------
+
+const AUDIT_PAGE_SIZE = 50;
+
+async function Audit({ page }: { page: number }) {
+  const total = await prisma.auditEvent.count();
+  const events = await prisma.auditEvent.findMany({
+    orderBy: { createdAt: "desc" },
+    skip: (page - 1) * AUDIT_PAGE_SIZE,
+    take: AUDIT_PAGE_SIZE,
+  });
+  const pageCount = Math.max(1, Math.ceil(total / AUDIT_PAGE_SIZE));
+  return (
+    <>
+      <p className="meta">
+        Append-only trail of destructive and high-impact admin actions (deletes, merges).
+        {total ? ` ${total} event${total === 1 ? "" : "s"} recorded.` : " Nothing recorded yet."}
+      </p>
+      <div style={{ display: "grid", gap: 8 }}>
+        {events.map((e) => (
+          <div key={e.id} className="card" style={{ padding: "10px 14px", display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
+            <span className="meta">{fmtDateTime(e.createdAt)}</span>
+            <strong>{e.action}</strong>
+            <code className="meta" style={{ wordBreak: "break-all" }}>{e.target}</code>
+            <span className="badge" style={{ color: e.outcome === "failed" ? "crimson" : "#1a7f37" }}>{e.outcome}</span>
+            <span className="meta">by {e.actor}</span>
+            {e.detail ? (
+              <code className="meta" style={{ flex: "1 1 100%", wordBreak: "break-all" }}>{e.detail}</code>
+            ) : null}
+          </div>
+        ))}
+        {events.length === 0 ? <div className="empty">No audit events yet.</div> : null}
+      </div>
+      {pageCount > 1 ? (
+        <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+          {page > 1 ? <Link className="button ghost" href={`/admin?tab=audit&page=${page - 1}`}>← Prev</Link> : null}
+          <span className="meta">page {page}/{pageCount}</span>
+          {page < pageCount ? <Link className="button ghost" href={`/admin?tab=audit&page=${page + 1}`}>Next →</Link> : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 // ---- Media tab -------------------------------------------------------------
 
 type MediaFile = { name: string; rel: string; size: number };
@@ -851,6 +974,7 @@ export default async function AdminPage({
   const cc = /^[A-Z]{2}$/.test(sp.cc || "") ? sp.cc! : null;
   const mediaKind = ["images", "leaflets", "manuals"].includes(sp.kind || "") ? sp.kind! : "";
   const mediaPage = Math.max(1, Number(sp.page) || 1);
+  const auditPage = Math.max(1, Number(sp.page) || 1);
 
   return (
     <div>
@@ -866,6 +990,7 @@ export default async function AdminPage({
       {tab === "leaflets" ? <Leaflets cc={cc} /> : null}
       {tab === "products" ? <Products q={q} /> : null}
       {tab === "media" ? <Media kind={mediaKind} page={mediaPage} /> : null}
+      {tab === "audit" ? <Audit page={auditPage} /> : null}
     </div>
   );
 }

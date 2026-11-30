@@ -6,18 +6,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/db";
 import { guardAdmin } from "@/lib/admin";
+import { startAdminJob } from "@/lib/jobs";
+import { recordAudit } from "@/lib/audit";
+import { COUNTRIES } from "@/lib/lidl/catalog";
 import { setFlash } from "./flash";
-
-// Background job status, shown on the dashboard after it refreshes.
-export type AdminJobStatus = {
-  name: string;
-  startedAt: string;
-  finishedAt?: string;
-  ok?: boolean;
-  detail?: string;
-};
-
-const g = globalThis as unknown as { __lidlrAdminJob?: AdminJobStatus | null };
 
 async function guard() {
   return guardAdmin();
@@ -34,32 +26,16 @@ function parseDate(raw: FormDataEntryValue | null): Date | null {
   return isNaN(d.getTime()) ? null : d;
 }
 
-// One active background job at a time (resource limit); returns false and
-// leaves the current status untouched if a job is still running.
-function jobBusy(): boolean {
-  return !!g.__lidlrAdminJob && !g.__lidlrAdminJob.finishedAt;
-}
+// One active background job at a time — enforced by a database lease
+// (src/lib/jobs.ts) so it holds across restarts and replicas.
 
-async function runJob(name: string, fn: () => Promise<string>) {
-  g.__lidlrAdminJob = { name, startedAt: new Date().toISOString() };
-  try {
-    const detail = await fn();
-    g.__lidlrAdminJob = {
-      name,
-      startedAt: g.__lidlrAdminJob.startedAt,
-      finishedAt: new Date().toISOString(),
-      ok: true,
-      detail,
-    };
-  } catch (err) {
-    g.__lidlrAdminJob = {
-      name,
-      startedAt: g.__lidlrAdminJob.startedAt,
-      finishedAt: new Date().toISOString(),
-      ok: false,
-      detail: err instanceof Error ? err.message : String(err),
-    };
-  }
+// Jobs that touch every country: starting one is high-impact, so the form
+// must carry an explicit confirmation checkbox (validated here, server-side).
+const CONFIRM_JOBS = new Set(["crawl-all", "leaflets-all", "parkprice"]);
+
+async function runJob(name: string, type: string, scope: string | null, requestedBy: string | null, fn: () => Promise<string>) {
+  const started = await startAdminJob({ name, type, scope, requestedBy, fn });
+  if (!started) throw new Error("A background job is already running — wait for it to finish");
   revalidatePath("/admin");
 }
 
@@ -73,12 +49,18 @@ export async function adminRunJob(formData: FormData) {
 }
 
 async function runAdminJob(formData: FormData) {
-  await guard();
-  if (jobBusy()) throw new Error("A background job is already running — wait for it to finish");
+  const admin = await guard();
   const job = String(formData.get("job") || "");
   const cc = String(formData.get("cc") || "").trim().toUpperCase() || null;
+  if (cc && !COUNTRIES.some((c) => c.enabled && c.code === cc)) {
+    throw new Error("Unknown or disabled country code");
+  }
+  if (CONFIRM_JOBS.has(job) && formData.get("confirm") !== "on") {
+    throw new Error("This job affects every country — tick the confirmation box to run it");
+  }
   const maxRaw = Number(formData.get("max") || 0);
   const max = Number.isFinite(maxRaw) && maxRaw > 0 ? Math.min(maxRaw, 10000) : undefined;
+  const requestedBy = admin.email;
 
   const { runCrawl } = await import("@/lib/lidl/crawler");
   const { fetchLeaflets, evaluateLeafletOffers } = await import("@/lib/leaflets");
@@ -89,29 +71,29 @@ async function runAdminJob(formData: FormData) {
   switch (job) {
     case "crawl-country":
       if (!cc) throw new Error("Country code required");
-      void runJob(`crawl ${cc}`, async () => JSON.stringify(await runCrawl({ countries: [cc], source: "admin" })));
+      await runJob(`crawl ${cc}`, "crawl", cc, requestedBy, async () => JSON.stringify(await runCrawl({ countries: [cc], source: "admin" })));
       break;
     case "crawl-all":
-      void runJob("crawl all countries", async () =>
+      await runJob("crawl all countries", "crawl", "all", requestedBy, async () =>
         JSON.stringify(await runCrawl({ countries: undefined, source: "admin" })),
       );
       break;
     case "leaflets-country":
       if (!cc) throw new Error("Country code required");
-      void runJob(`leaflets ${cc}`, async () =>
+      await runJob(`leaflets ${cc}`, "leaflets", cc, requestedBy, async () =>
         JSON.stringify(await fetchLeaflets({ countries: [cc] })),
       );
       break;
     case "leaflets-all":
-      void runJob("leaflets all countries", async () => JSON.stringify(await fetchLeaflets()));
+      await runJob("leaflets all countries", "leaflets", "all", requestedBy, async () => JSON.stringify(await fetchLeaflets()));
       break;
     case "offers-eval":
-      void runJob("re-evaluate leaflet offers", async () =>
+      await runJob("re-evaluate leaflet offers", "offers-eval", null, requestedBy, async () =>
         `${await evaluateLeafletOffers()} notifications created`,
       );
       break;
     case "titles": {
-      void runJob("translate everything", async () => {
+      await runJob("translate everything", "titles", null, requestedBy, async () => {
         const { translateEverything } = await import("@/lib/translateAll");
         const lines: string[] = [];
         const r = await translateEverything({
@@ -127,23 +109,23 @@ async function runAdminJob(formData: FormData) {
       break;
     }
     case "manuals":
-      void runJob("manuals + descriptions", async () =>
+      await runJob("manuals + descriptions", "manuals", null, requestedBy, async () =>
         JSON.stringify(await fetchManuals({ maxPerRun: max ?? 150 })),
       );
       break;
     case "images":
-      void runJob("archive images", async () =>
+      await runJob("archive images", "images", null, requestedBy, async () =>
         JSON.stringify(await fetchImages({ maxPerRun: max ?? 400 })),
       );
       break;
     case "reconcile":
-      void runJob("translation double-check", async () =>
+      await runJob("translation double-check", "reconcile", null, requestedBy, async () =>
         JSON.stringify(await reconcileTranslations({ limit: max })),
       );
       break;
     case "parkprice": {
       const createMissing = formData.get("createMissing") === "on";
-      void runJob("ParkPrice import", async () => {
+      await runJob("ParkPrice import", "parkprice", "all", requestedBy, async () => {
         const { importParkPrice } = await import("@/lib/parkprice");
         const lines: string[] = [];
         const summary = await importParkPrice({
@@ -385,7 +367,7 @@ export async function adminSetLeafletPdf(formData: FormData) {
 // Media manager: delete a file from data/images, data/leaflets/<CC>/ or
 // data/manuals/ and keep the database rows consistent with the disk.
 export async function adminDeleteMedia(formData: FormData) {
-  await guard();
+  const admin = await guard();
   try {
     const kind = String(formData.get("kind") || "");
     const file = path.basename(String(formData.get("file") || "")); // basename blocks path traversal
@@ -394,6 +376,7 @@ export async function adminDeleteMedia(formData: FormData) {
       const p = path.join(dataDir(), "images", file);
       if (!fs.existsSync(p)) throw new Error("File not found");
       fs.rmSync(p);
+      await recordAudit({ actor: admin.email, action: "media.delete", target: `images/${file}` });
       setFlash(`Deleted image ${file}. Products that used it fall back to their other images.`);
     } else if (kind === "leaflet") {
       const cc = String(formData.get("cc") || "").toUpperCase();
@@ -403,6 +386,7 @@ export async function adminDeleteMedia(formData: FormData) {
       fs.rmSync(p);
       const flyerId = file.replace(/\.pdf$/, "");
       const r = await prisma.leaflet.updateMany({ where: { countryCode: cc, flyerId }, data: { pdfStored: false } });
+      await recordAudit({ actor: admin.email, action: "media.delete", target: `leaflets/${cc}/${file}`, detail: `${r.count} leaflet row(s) reset to cover-only` });
       setFlash(`Deleted leaflet PDF ${cc}/${file}${r.count ? `; ${r.count} leaflet row(s) now show “cover only”` : ""}.`);
     } else if (kind === "manual") {
       // manuals live in per-product subfolders: data/manuals/<erp>/<sha>.pdf —
@@ -419,6 +403,7 @@ export async function adminDeleteMedia(formData: FormData) {
         // folder not empty or already gone — fine
       }
       const r = await prisma.manual.updateMany({ where: { storedPath: { contains: base } }, data: { stored: false, storedPath: null } });
+      await recordAudit({ actor: admin.email, action: "media.delete", target: `manuals/${file}`, detail: `${r.count} manual row(s) reset` });
       setFlash(`Deleted manual file ${file}${r.count ? `; ${r.count} manual row(s) reset and will re-fetch` : ""}.`);
     } else {
       throw new Error("Unknown media kind");
@@ -431,7 +416,7 @@ export async function adminDeleteMedia(formData: FormData) {
 }
 
 export async function adminDeleteLeaflet(formData: FormData) {
-  await guard();
+  const admin = await guard();
   const id = Number(formData.get("id") || 0);
   if (!id) throw new Error("Leaflet id required");
   const leaflet = await prisma.leaflet.findUnique({ where: { id } });
@@ -445,6 +430,12 @@ export async function adminDeleteLeaflet(formData: FormData) {
     }
   }
   await prisma.leaflet.delete({ where: { id } });
+  await recordAudit({
+    actor: admin.email,
+    action: "leaflet.delete",
+    target: `leaflet #${id} (${leaflet.countryCode} · ${leaflet.flyerId})`,
+    detail: leaflet.pdfStored ? "archived PDF removed from disk" : null,
+  });
   revalidatePath("/admin");
   revalidatePath("/archive");
 }

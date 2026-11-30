@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { guardAdmin } from "@/lib/admin";
+import { recordAudit } from "@/lib/audit";
 import { mergeProducts } from "@/lib/merge";
 import { setFlash } from "./flash";
 
@@ -29,14 +30,16 @@ export async function adminMergeSuggestion(formData: FormData) {
  * Merge product `drop` into product `keep` (see src/lib/merge.ts).
  */
 export async function adminMergeProducts(formData: FormData) {
-  await guard();
+  const admin = await guard();
   const keepErp = String(formData.get("keep") || "").trim();
   const dropErp = String(formData.get("drop") || "").trim();
   if (!keepErp || !dropErp) throw new Error("Both products are required");
   try {
     await mergeProducts(keepErp, dropErp);
+    await recordAudit({ actor: admin.email, action: "product.merge", target: `${dropErp} → ${keepErp}` });
     setFlash(`Merged ${dropErp} into ${keepErp}: listings, snapshots, trackings, notifications, manuals and offers now belong to ${keepErp}.`);
   } catch (e) {
+    await recordAudit({ actor: admin.email, action: "product.merge", target: `${dropErp} → ${keepErp}`, outcome: "failed", detail: e instanceof Error ? e.message : String(e) });
     setFlash(`Merge failed: ${e instanceof Error ? e.message : String(e)}`, false);
   }
   revalidatePath("/admin");
