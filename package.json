@@ -5,6 +5,8 @@
   "scripts": {
     "dev": "next dev",
     "build": "prisma generate && next build",
+    "test": "npm run test:db && DATABASE_URL=\"file:./test.db\" node --import tsx --test tests/parse.test.ts tests/catalog.test.ts",
+    "test:db": "DATABASE_URL=\"file:./test.db\" prisma db push --force-reset --skip-generate",
     "start": "next start",
     "lint": "next lint",
     "db:push": "prisma db push",
@@ -32,6 +34,7 @@
     "@types/nodemailer": "^8.0.2",
     "@types/react": "^19.0.0",
     "prisma": "^6.2.1",
+    "tsx": "^4.23.15",
     "typescript": "^5.7.0"
   }
 }

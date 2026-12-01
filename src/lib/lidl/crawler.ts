@@ -43,6 +43,22 @@ async function fxRateFor(currency?: string): Promise<number | null> {
   return fxCache?.rates[currency] ?? null;
 }
 
+// EUR-normalised copy of a local price, written alongside the raw amount so
+// filters can compare prices across countries in the database. Null when the
+// conversion is impossible (unknown currency/rate) — never zero.
+function toEur(amount: number | null | undefined, currency: string | undefined, rates: Record<string, number> | undefined): number | null {
+  if (amount == null) return null;
+  const cur = currency || "EUR";
+  if (cur === "EUR") return amount;
+  const rate = rates?.[cur];
+  return rate ? amount / rate : null;
+}
+
+async function eurRates(): Promise<Record<string, number> | undefined> {
+  if (!fxCache) fxCache = await getFxRates();
+  return fxCache?.rates;
+}
+
 function promoLabel(item: LidlItem): string | undefined {
   if (item.dealOfDay) return "Deal of the day" + (item.promo ? ` | ${item.promo}` : "");
   if (item.flashSale) return "Flash sale" + (item.promo ? ` | ${item.promo}` : "");
@@ -59,9 +75,22 @@ async function ensureCountries() {
   }
 }
 
+// canonical Brand id per crawler brandSlug (undefined = unrecognised label,
+// left for the admin review queue)
+const brandIdCache = new Map<string, number | null>();
+async function brandIdFor(slug: string | undefined): Promise<number | null> {
+  if (!slug) return null;
+  if (!brandIdCache.has(slug)) {
+    const b = await prisma.brand.findUnique({ where: { slug }, select: { id: true } });
+    brandIdCache.set(slug, b?.id ?? null);
+  }
+  return brandIdCache.get(slug) ?? null;
+}
+
 async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: boolean; priceChanged: boolean }> {
   const brandSlug = slugifyBrand(item.brandName);
   const now = new Date();
+  const brandId = await brandIdFor(brandSlug);
 
   const existingProduct = await prisma.product.findUnique({ where: { erpNumber: item.erpNumber }, select: { titleEn: true } });
   const productData = {
@@ -78,10 +107,11 @@ async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: b
 
   await prisma.product.upsert({
     where: { erpNumber: item.erpNumber },
-    update: { ...productData, ...(titleEn ? { titleEn } : {}), ...(item.ians?.length ? { ians: JSON.stringify(item.ians) } : {}) },
+    update: { ...productData, ...(titleEn ? { titleEn } : {}), ...(brandId ? { brandId } : {}), ...(item.ians?.length ? { ians: JSON.stringify(item.ians) } : {}) },
     create: {
       erpNumber: item.erpNumber,
       ...productData,
+      ...(brandId ? { brandId } : {}),
       ...(item.ians?.length ? { ians: JSON.stringify(item.ians) } : {}),
       category: item.category,
       imageUrl: item.imageUrl,
@@ -95,11 +125,15 @@ async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: b
     where: { erpNumber_countryCode: { erpNumber: item.erpNumber, countryCode: cc.code } },
   });
 
+  const rates = await eurRates();
+  const currency = item.currency ?? cc.currency;
   const data = {
     url: item.url ? `https://${cc.host}${item.url}` : item.url ?? null,
     currentPrice: price,
     oldPrice: item.oldPrice,
-    currency: item.currency ?? cc.currency,
+    currentPriceEur: toEur(price, currency, rates),
+    oldPriceEur: toEur(item.oldPrice, currency, rates),
+    currency,
     online: item.online,
     stockText: item.stockText,
     stockOk: item.stockOk,

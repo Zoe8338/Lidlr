@@ -185,64 +185,54 @@ export function ViewToggle({ view }: { view: "table" | "cards" }) {
   );
 }
 
-// Brand → Sub-line filter group: the sub-line select adapts to the chosen
-// brand family and is greyed out (disabled) when the brand has no sub-lines
-// (or when no brand is selected yet).
-export function BrandSubLine({
-  families,
-  subLines,
-  brand,
-  subline,
+export type GroupOption = { value: string; label: string; count?: number; depth?: number; selected?: boolean };
+
+// Searchable multi-select checkbox group used by the catalogue filter panel.
+// Checkbox changes auto-submit the surrounding GET form so results update
+// immediately; the text box only narrows the visible options.
+export function CheckboxGroup({
+  name,
+  title,
+  options,
+  searchable = false,
 }: {
-  families: string[];
-  subLines: Record<string, string[]>;
-  brand: string;
-  subline: string;
+  name: string;
+  title: string;
+  options: GroupOption[];
+  searchable?: boolean;
 }) {
-  const [family, setFamily] = useState(brand);
-  const [sub, setSub] = useState(subline);
-  const options = family ? (subLines[family] ?? null) : null;
-  const activeSub = options?.includes(sub) ? sub : "";
+  const [term, setTerm] = useState("");
+  const needle = term.trim().toLowerCase();
+  const visible = needle ? options.filter((o) => o.label.toLowerCase().includes(needle)) : options;
   return (
-    <div className="field-grid">
-      <label className="field">
-        <span>Brand</span>
-        <select
-          name="brand"
-          value={family}
-          onChange={(e) => {
-            setFamily(e.target.value);
-            setSub("");
-          }}
-        >
-          <option value="">Any brand</option>
-          {families.map((f) => (
-            <option key={f} value={f}>
-              {f.charAt(0).toUpperCase() + f.slice(1)}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="field" style={{ opacity: options ? 1 : 0.45 }}>
-        <span>Sub-line</span>
-        <select
-          name="subline"
-          value={activeSub}
-          disabled={!options}
-          onChange={(e) => setSub(e.currentTarget.value)}
-          aria-disabled={!options}
-        >
-          {options === null ? (
-            <option value="">{family ? "No sub-lines" : "Choose a brand first"}</option>
-          ) : (
-            options.map((l) => (
-              <option key={l} value={l}>
-                {l}
-              </option>
-            ))
-          )}
-        </select>
-      </label>
-    </div>
+    <fieldset className="facet-group">
+      <legend>{title}</legend>
+      {searchable && options.length > 6 ? (
+        <input
+          type="search"
+          className="facet-search"
+          placeholder={`Search ${title.toLowerCase()}…`}
+          value={term}
+          onChange={(e) => setTerm(e.target.value)}
+          aria-label={`Search ${title.toLowerCase()}`}
+        />
+      ) : null}
+      <div className="facet-options">
+        {visible.length === 0 ? <span className="facet-empty">No matches</span> : null}
+        {visible.map((o) => (
+          <label key={o.value} className="facet-option" style={{ paddingLeft: (o.depth ?? 0) * 14 }}>
+            <input
+              type="checkbox"
+              name={name}
+              value={o.value}
+              defaultChecked={o.selected}
+              onChange={(e) => e.currentTarget.form?.requestSubmit()}
+            />
+            <span className="facet-label">{o.label}</span>
+            {o.count != null ? <span className="facet-count">{o.count}</span> : null}
+          </label>
+        ))}
+      </div>
+    </fieldset>
   );
 }

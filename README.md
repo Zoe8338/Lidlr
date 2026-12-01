@@ -443,6 +443,36 @@ Dentalux and all Livarno lines — sponsored results that Lidl's search API
 injects for other brands are dropped at crawl time (`inFamily` filter), and
 `npm run prune` removes anything foreign from the database.
 
+## Canonical taxonomy & filter engine
+
+Filtering runs entirely in the database through one shared engine
+(`src/lib/filters.ts`) used by `/products`, the dedicated `/brand/[slug]` and
+`/category/[slug]` pages and `/api/products`. Country + price + availability
+are always evaluated against the **same** Listing row (so Portugal + ≤€100 can
+never match through a cheaper German listing), within a filter group selections
+are OR, between groups AND, and facet counts are distinct products computed
+over the whole filtered set.
+
+Canonical brands (with sub-brands), a hierarchical category tree and
+category-scoped technical attribute definitions live in new tables and are
+managed on the admin **Taxonomy** tab. After deploying a release with this
+feature, an admin should (once):
+
+1. press **Seed taxonomy** (idempotent),
+2. press **Link products → canonical brands** (matches `Product.brandSlug`),
+3. press **Backfill EUR prices** repeatedly until it reports 0 updated —
+   crawls write `currentPriceEur`/`oldPriceEur` from then on automatically.
+
+Products whose crawler brand label is unknown land in the review queues on the
+same tab and keep their original label until an admin classifies them.
+
+## Automated tests
+
+`npm test` resets a dedicated SQLite test database, seeds fixtures with
+multi-country listings (including the per-country price trap) and runs the
+filter-engine regression suite plus parser unit tests via the built-in
+node:test runner.
+
 ## Search & SEO
 
 Search tokenizes every word (AND across tokens) and expands tokens through a

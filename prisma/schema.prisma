@@ -21,6 +21,94 @@ model Country {
   listings      Listing[]
 }
 
+// Canonical brand taxonomy. A brand with no parent is a top-level brand; a
+// brand with a parent is a sub-brand (Parkside -> Parkside Performance).
+// Products keep the raw crawler label in brandName/brandSlug for traceability.
+model Brand {
+  id          Int      @id @default(autoincrement())
+  name        String
+  slug        String   @unique
+  parentId    Int?
+  parent      Brand?   @relation("BrandTree", fields: [parentId], references: [id])
+  children    Brand[]  @relation("BrandTree")
+  description String?
+  logo        String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @default(now()) @updatedAt
+  products    Product[]
+
+  @@index([parentId])
+}
+
+// Canonical category taxonomy, independent of brands. Products link through
+// the ProductCategory join (multiple categories allowed, duplicates prevented
+// by the unique constraint). The legacy Product.category free-text field is
+// kept as the crawler-provided label.
+model Category {
+  id           Int       @id @default(autoincrement())
+  name         String
+  slug         String    @unique
+  parentId     Int?
+  parent       Category? @relation("CategoryTree", fields: [parentId], references: [id])
+  children     Category[] @relation("CategoryTree")
+  description  String?
+  displayOrder Int       @default(0)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @default(now()) @updatedAt
+  products     ProductCategory[]
+  attributes   AttributeDefinition[]
+
+  @@index([parentId])
+}
+
+model ProductCategory {
+  erpNumber  String
+  categoryId Int
+  assignedBy String    @default("system")
+  createdAt  DateTime  @default(now())
+  product    Product   @relation(fields: [erpNumber], references: [erpNumber], onDelete: Cascade)
+  category   Category  @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@unique([erpNumber, categoryId])
+  @@index([categoryId])
+}
+
+// Category-dependent technical attribute definitions (Voltage, Power, ...).
+// categoryId null = applies to every category. dataType: text | number | boolean.
+model AttributeDefinition {
+  id           Int                @id @default(autoincrement())
+  categoryId   Int?
+  category     Category?          @relation(fields: [categoryId], references: [id])
+  name         String
+  slug         String             @unique
+  dataType     String
+  unit         String?
+  filterable   Boolean            @default(true)
+  searchable   Boolean            @default(false)
+  displayOrder Int                @default(0)
+  values       ProductAttribute[]
+
+  @@index([categoryId])
+}
+
+// Typed product attribute value; exactly one value field is set, matching the
+// definition's dataType.
+model ProductAttribute {
+  id           Int                 @id @default(autoincrement())
+  erpNumber    String
+  attributeId  Int
+  valueText    String?
+  valueNumber  Float?
+  valueBoolean Boolean?
+  updatedAt    DateTime            @default(now()) @updatedAt
+  product      Product             @relation(fields: [erpNumber], references: [erpNumber], onDelete: Cascade)
+  attribute    AttributeDefinition @relation(fields: [attributeId], references: [id], onDelete: Cascade)
+
+  @@unique([erpNumber, attributeId])
+  @@index([attributeId, valueNumber])
+  @@index([erpNumber])
+}
+
 model Product {
   erpNumber     String         @id
   // Lidl IAN article numbers (e.g. ["494209"]) captured from the search API
@@ -34,6 +122,12 @@ model Product {
   specsEn       String?
   brandName     String?
   brandSlug     String?
+  // canonical taxonomy links (brandName/brandSlug/category above stay as the
+  // original crawler-provided labels for traceability)
+  brandId       Int?
+  brand         Brand?         @relation(fields: [brandId], references: [id])
+  categories    ProductCategory[]
+  attributes    ProductAttribute[]
   category      String?
   imageUrl      String?
   images        String?
@@ -42,6 +136,10 @@ model Product {
   firstSeen     DateTime       @default(now())
   lastSeen      DateTime       @default(now())
   removed       Boolean        @default(false)
+
+  @@index([brandId])
+  @@index([lastSeen])
+
   listings        Listing[]
   snapshots       Snapshot[]
   trackings       Tracking[]
@@ -60,6 +158,11 @@ model Listing {
   url            String?
   currentPrice   Float?
   oldPrice       Float?
+  // EUR-normalised copies of currentPrice/oldPrice, written at crawl time with
+  // the then-current ECB rates and backfilled for older rows. Null = unknown
+  // (missing rate) — never treated as zero by filters.
+  currentPriceEur Float?
+  oldPriceEur     Float?
   currency       String?
   online         Boolean?
   stockText      String?
@@ -73,6 +176,7 @@ model Listing {
 
   @@unique([erpNumber, countryCode])
   @@index([countryCode, currentPrice])
+  @@index([countryCode, currentPriceEur])
   @@index([erpNumber])
 }
 
