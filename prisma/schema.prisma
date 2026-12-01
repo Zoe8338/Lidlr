@@ -263,8 +263,8 @@ model JobRun {
   finishedAt        DateTime?
   detail            String?
   error             String?
-
-  @@index([startedAt])
+  // last few live progress lines while the job is running (cleared on finish)
+  progress          String?
 }
 
 // Per-slot lease rows (admin-0 … admin-<N-1>) that gate concurrent admin job

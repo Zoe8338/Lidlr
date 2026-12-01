@@ -110,7 +110,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // Backfill pass: archive images for every product that has none stored yet.
 export async function fetchImages(
-  opts: { maxPerRun?: number; countries?: string[]; shouldStop?: () => boolean } = {},
+  opts: { maxPerRun?: number; countries?: string[]; shouldStop?: () => boolean; onProgress?: (line: string) => void } = {},
 ): Promise<{ products: number; archived: number; errors: number }> {
   const cap = opts.maxPerRun ?? Number(process.env.IMAGE_FETCH_PER_RUN || 400);
   const products = await prisma.product.findMany({
@@ -138,6 +138,7 @@ export async function fetchImages(
       errors++;
     }
     if (files.length) archived++;
+    opts.onProgress?.(`${archived}/${products.length} products got images archived`);
   }
   return { products: products.length, archived, errors };
 }

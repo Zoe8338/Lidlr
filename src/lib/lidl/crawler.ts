@@ -13,6 +13,8 @@ export type CrawlOptions = {
   maxItemsPerBrand?: number;
   /** cooperative cancellation — checked before each country */
   shouldStop?: () => boolean;
+  /** one line per finished country (admin job live progress) */
+  onProgress?: (line: string) => void;
 };
 
 export type CrawlSummary = {
@@ -281,6 +283,8 @@ export async function runCrawl(opts: CrawlOptions = {}): Promise<CrawlSummary> {
       }
     }
 
+    const newBefore = newItems;
+    const changesBefore = priceChanges;
     if (countryItems.length) {
       for (const item of countryItems) {
         const r = await upsertItem(item, cc);
@@ -288,6 +292,9 @@ export async function runCrawl(opts: CrawlOptions = {}): Promise<CrawlSummary> {
         if (r.priceChanged) priceChanges++;
       }
     }
+    opts.onProgress?.(
+      `${cc.code}: ${countryItems.length} items, +${newItems - newBefore} new, ${priceChanges - changesBefore} price changes`,
+    );
 
     await sleep(DELAY_MS);
   }

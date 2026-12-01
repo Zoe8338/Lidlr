@@ -324,7 +324,7 @@ export type LeafletSummary = {
 };
 
 export async function fetchLeaflets(
-  opts: { countries?: string[]; downloadPdf?: boolean; shouldStop?: () => boolean } = {},
+  opts: { countries?: string[]; downloadPdf?: boolean; shouldStop?: () => boolean; onProgress?: (line: string) => void } = {},
 ): Promise<LeafletSummary> {
   const downloadPdf = opts.downloadPdf ?? process.env.ARCHIVE_LEAFLET_PDF !== "0";
   const wanted = opts.countries?.map((c) => c.toUpperCase());
@@ -419,6 +419,7 @@ export async function fetchLeaflets(
             await storeOffers(stored.id, card.flyerId, cc.host, products);
           } catch {}
         }
+        opts.onProgress?.(`${cc.code}: ${name}${dl.stored ? " — PDF archived" : ""}${products?.length ? `, ${products.length} offers` : ""}`);
         await sleep(DELAY_MS);
       } catch {
         errors++;

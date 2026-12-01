@@ -218,7 +218,7 @@ function preferredUrls(listings: { id: number; url: string | null; countryCode: 
 export type ManualSummary = { products: number; manuals: number; stored: number; errors: number };
 
 export async function fetchManuals(
-  opts: { countries?: string[]; maxPerRun?: number; shouldStop?: () => boolean } = {},
+  opts: { countries?: string[]; maxPerRun?: number; shouldStop?: () => boolean; onProgress?: (line: string) => void } = {},
 ): Promise<ManualSummary> {
   const perRun = Math.max(0, opts.maxPerRun ?? MAX_PER_RUN);
   const wanted = opts.countries?.map((c) => c.toUpperCase());
@@ -321,6 +321,7 @@ export async function fetchManuals(
       await sleep(DELAY_MS);
     }
     await prisma.product.update({ where: { erpNumber: product.erpNumber }, data: { manualCheckedAt: new Date() } });
+    opts.onProgress?.(`${checked}/${perRun} products checked · ${manuals} manuals, ${stored} archived`);
   }
 
   return { products: checked, manuals, stored, errors };

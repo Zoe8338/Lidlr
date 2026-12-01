@@ -86,23 +86,23 @@ async function runAdminJob(formData: FormData) {
     case "crawl-country":
       if (!cc) throw new Error("Country code required");
       await runJob(`crawl ${cc}`, "crawl", cc, requestedBy, async (job) =>
-        JSON.stringify(await runCrawl({ countries: [cc], source: "admin", shouldStop: job.cancelled })),
+        JSON.stringify(await runCrawl({ countries: [cc], source: "admin", shouldStop: job.cancelled, onProgress: job.progress })),
       );
       break;
     case "crawl-all":
       await runJob("crawl all countries", "crawl", "all", requestedBy, async (job) =>
-        JSON.stringify(await runCrawl({ countries: undefined, source: "admin", shouldStop: job.cancelled })),
+        JSON.stringify(await runCrawl({ countries: undefined, source: "admin", shouldStop: job.cancelled, onProgress: job.progress })),
       );
       break;
     case "leaflets-country":
       if (!cc) throw new Error("Country code required");
       await runJob(`leaflets ${cc}`, "leaflets", cc, requestedBy, async (job) =>
-        JSON.stringify(await fetchLeaflets({ countries: [cc], shouldStop: job.cancelled })),
+        JSON.stringify(await fetchLeaflets({ countries: [cc], shouldStop: job.cancelled, onProgress: job.progress })),
       );
       break;
     case "leaflets-all":
       await runJob("leaflets all countries", "leaflets", "all", requestedBy, async (job) =>
-        JSON.stringify(await fetchLeaflets({ shouldStop: job.cancelled })),
+        JSON.stringify(await fetchLeaflets({ shouldStop: job.cancelled, onProgress: job.progress })),
       );
       break;
       break;
@@ -122,6 +122,7 @@ async function runAdminJob(formData: FormData) {
             lines.push(line);
             if (lines.length > 40) lines.shift();
             console.log(`[translate-all] ${line}`);
+            job.progress(line);
           },
         });
         return JSON.stringify(r, null, 2) + (lines.length ? `\n${lines.join("\n")}` : "");
@@ -130,17 +131,17 @@ async function runAdminJob(formData: FormData) {
     }
     case "manuals":
       await runJob("manuals + descriptions", "manuals", null, requestedBy, async (job) =>
-        JSON.stringify(await fetchManuals({ maxPerRun: max ?? 150, shouldStop: job.cancelled })),
+        JSON.stringify(await fetchManuals({ maxPerRun: max ?? 150, shouldStop: job.cancelled, onProgress: job.progress })),
       );
       break;
     case "images":
       await runJob("archive images", "images", null, requestedBy, async (job) =>
-        JSON.stringify(await fetchImages({ maxPerRun: max ?? 400, shouldStop: job.cancelled })),
+        JSON.stringify(await fetchImages({ maxPerRun: max ?? 400, shouldStop: job.cancelled, onProgress: job.progress })),
       );
       break;
     case "reconcile":
       await runJob("translation double-check", "reconcile", null, requestedBy, async (job) =>
-        JSON.stringify(await reconcileTranslations({ limit: max, shouldStop: job.cancelled })),
+        JSON.stringify(await reconcileTranslations({ limit: max, shouldStop: job.cancelled, onProgress: job.progress })),
       );
       break;
     case "parkprice": {
@@ -156,6 +157,7 @@ async function runAdminJob(formData: FormData) {
             lines.push(line);
             if (lines.length > 40) lines.shift();
             console.log(`[parkprice] ${line}`);
+            job.progress(line);
           },
         });
         return JSON.stringify(summary, null, 2) + (lines.length ? `\nlast log:\n${lines.join("\n")}` : "");

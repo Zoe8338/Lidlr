@@ -10,7 +10,7 @@ import { currentAdmin, roleCan, adminRole, type AdminRole } from "@/lib/admin";
 import { COUNTRIES } from "@/lib/lidl/catalog";
 import { enabledCountries } from "@/lib/countries";
 import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
-import { recentJobRuns } from "@/lib/jobs";
+import { pagedJobRuns, recentJobRuns } from "@/lib/jobs";
 import {
   adminCancelJob,
   adminCancelNotification,
@@ -41,6 +41,8 @@ import {
 import { adminImportParkPrice, adminMergeProducts, adminMergeSuggestion } from "./mergeActions";
 import { findMergeSuggestions } from "@/lib/merge";
 import { ToastStack, type ToastItem } from "@/components/Toast";
+import { AutoRefresh } from "@/components/AutoRefresh";
+import { PageNumbers } from "@/components/Pager";
 import HealthPanel from "./HealthPanel";
 
 export const dynamic = "force-dynamic";
@@ -131,10 +133,12 @@ async function AdminToasts() {
 
 function JobRunsTable({ runs }: { runs: Awaited<ReturnType<typeof recentJobRuns>> }) {
   if (!runs.length) return <div className="meta">No jobs have run yet.</div>;
+  const anyRunning = runs.some((r) => r.status === "running" || r.status === "cancelling");
   const badgeColor = (r: Awaited<ReturnType<typeof recentJobRuns>>[number]) =>
     r.status === "failed" ? "crimson" : r.status === "succeeded" ? "#1a7f37" : r.status === "cancelled" ? "#6b7280" : r.status === "cancelling" ? "#b58105" : undefined;
   return (
     <div style={{ display: "grid", gap: 8 }}>
+      {anyRunning ? <AutoRefresh seconds={5} /> : null}
       {runs.map((r) => (
         <div key={r.id} className="card" style={{ padding: "10px 14px", display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
           <strong>{r.name}</strong>
@@ -151,6 +155,11 @@ function JobRunsTable({ runs }: { runs: Awaited<ReturnType<typeof recentJobRuns>
                 {r.status === "cancelling" ? "Cancelling…" : "Cancel"}
               </button>
             </form>
+          ) : null}
+          {r.status === "running" || r.status === "cancelling" ? (
+            <code className="job-live" aria-label="Live job progress">
+              {(r.progress || "starting up — first progress lines appear here as the job works").split("\n").slice(-5).join("\n")}
+            </code>
           ) : null}
           {r.detail || r.error ? (
             <code className="meta" style={{ flex: "1 1 100%", wordBreak: "break-all", whiteSpace: "pre-wrap" }}>
@@ -218,9 +227,8 @@ async function Overview() {
   );
 }
 
-async function Jobs() {
-  const runs = await recentJobRuns(15);
-  const enabled = await enabledCountries();
+async function Jobs({ page }: { page: number }) {
+  const [{ runs, total, page: current, totalPages }, enabled] = await Promise.all([pagedJobRuns(page, 8), enabledCountries()]);
   const countrySelect = (
     <select name="cc" defaultValue={enabled[0]?.code ?? "PT"} className="input">
       {enabled.map((c) => (
@@ -322,6 +330,12 @@ async function Jobs() {
     <h2 style={{ marginTop: 24 }}>Job history</h2>
     <p className="meta">Durable record of every admin job run — survives restarts. Scheduled crawls are recorded per country on the Overview tab.</p>
     <JobRunsTable runs={runs} />
+    <div className="pager">
+      <PageNumbers page={current} totalPages={totalPages} href={(n) => `/admin?tab=jobs&jpage=${n}`} />
+      <span style={{ alignSelf: "center", color: "var(--muted)", fontSize: 13 }}>
+        {total} run{total === 1 ? "" : "s"} · page {current} / {totalPages}
+      </span>
+    </div>
     </>
   );
 }
@@ -1752,7 +1766,7 @@ async function Media({ kind, page, q, filter, sort }: { kind: string; page: numb
 export default async function AdminPage({
   searchParams,
 }: {
-  searchParams: Promise<{ tab?: string; q?: string; cc?: string; kind?: string; page?: string; ppage?: string; filter?: string; keep?: string; drop?: string; mq?: string; mf?: string; ms?: string }>;
+  searchParams: Promise<{ tab?: string; q?: string; cc?: string; kind?: string; page?: string; ppage?: string; jpage?: string; filter?: string; keep?: string; drop?: string; mq?: string; mf?: string; ms?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect("/login?next=/admin");
@@ -1770,6 +1784,7 @@ export default async function AdminPage({
   const mediaKind = ["images", "leaflets", "manuals"].includes(sp.kind || "") ? sp.kind! : "";
   const page = Math.max(1, Number(sp.page) || 1);
   const ppage = Math.max(1, Number(sp.ppage) || 1);
+  const jpage = Math.max(1, Number(sp.jpage) || 1);
   const filter = (sp.filter || "").trim().slice(0, 20);
   const keep = (sp.keep || "").trim().slice(0, 40);
   const drop = (sp.drop || "").trim().slice(0, 40);
@@ -1793,7 +1808,7 @@ export default async function AdminPage({
       {tab === "prices" ? <Prices /> : null}
       {tab === "leaflets" ? <Leaflets cc={cc} /> : null}
       {tab === "media" ? <Media kind={mediaKind} page={page} q={mq} filter={mf} sort={ms} /> : null}
-      {tab === "jobs" ? <Jobs /> : null}
+      {tab === "jobs" ? <Jobs page={jpage} /> : null}
       {tab === "countries" ? <Countries /> : null}
       {tab === "notifications" ? <Notifications page={page} /> : null}
       {tab === "users" ? <Users q={q} page={page} /> : null}

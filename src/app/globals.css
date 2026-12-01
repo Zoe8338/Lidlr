@@ -474,6 +474,24 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
 .error-actions .button { padding: 8px 16px; font-size: 13.5px; }
 .error-page .meta { color: var(--muted); font-size: 12px; margin-top: 18px; }
 
+/* Live progress lines shown next to a running job's Cancel button (admin) */
+.job-live {
+  flex: 1 1 100%;
+  margin: 0;
+  padding: 8px 10px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: hidden;
+}
+[data-theme="dark"] .job-live { background: rgba(255, 255, 255, 0.03); }
+
 /* Health check spinner (admin Overview, while checks run in the background) */
 .health-spinner {
   display: inline-block;
