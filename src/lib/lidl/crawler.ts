@@ -78,15 +78,17 @@ async function ensureCountries() {
 }
 
 // canonical Brand id per crawler brandSlug (undefined = unrecognised label,
-// left for the admin review queue)
-const brandIdCache = new Map<string, number | null>();
+// left for the admin review queue). Only hits are cached: the taxonomy may be
+// seeded (or a brand added) while the process is running, and a cached miss
+// would keep new crawls unlinked until restart.
+const brandIdCache = new Map<string, number>();
 async function brandIdFor(slug: string | undefined): Promise<number | null> {
   if (!slug) return null;
-  if (!brandIdCache.has(slug)) {
-    const b = await prisma.brand.findUnique({ where: { slug }, select: { id: true } });
-    brandIdCache.set(slug, b?.id ?? null);
-  }
-  return brandIdCache.get(slug) ?? null;
+  const cached = brandIdCache.get(slug);
+  if (cached != null) return cached;
+  const b = await prisma.brand.findUnique({ where: { slug }, select: { id: true } });
+  if (b) brandIdCache.set(slug, b.id);
+  return b?.id ?? null;
 }
 
 async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: boolean; priceChanged: boolean }> {
