@@ -106,7 +106,7 @@ const KNOWN_BRAND_SLUGS = new Set(
 // migration or crawler change is involved. Extend the list to give other
 // families (e.g. Esmara) the same base row.
 export const BASE_SUB_LINES: { family: string; slug: string; label: string }[] = [
-  { family: "parkside", slug: "parkside-green", label: "Parkside (Green)" },
+  { family: "parkside", slug: "parkside-green", label: "Parkside Green" },
 ];
 
 // canonical slug for a sub-line label ("Cien Men" → cien-men; slugifyBrand

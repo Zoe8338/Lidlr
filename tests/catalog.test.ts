@@ -322,7 +322,7 @@ describe("virtual base sub-line (Parkside Green)", () => {
     const green = facets.brands.find((b) => b.slug === "parkside-green");
     assert.ok(parent && green, "both parent and base row must be listed");
     assert.equal(green!.parentId, parent!.id);
-    assert.equal(green!.name, "Parkside (Green)");
+    assert.equal(green!.name, "Parkside Green");
     assert.equal(green!.count, 3, "parent's own (base) products");
     const counts = rollUpTree(facets.brands);
     assert.equal(counts.get(parent!.id), 4, "rolled-up total must not double-count the base row");
