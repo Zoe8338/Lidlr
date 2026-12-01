@@ -324,7 +324,7 @@ export type LeafletSummary = {
 };
 
 export async function fetchLeaflets(
-  opts: { countries?: string[]; downloadPdf?: boolean } = {},
+  opts: { countries?: string[]; downloadPdf?: boolean; shouldStop?: () => boolean } = {},
 ): Promise<LeafletSummary> {
   const downloadPdf = opts.downloadPdf ?? process.env.ARCHIVE_LEAFLET_PDF !== "0";
   const wanted = opts.countries?.map((c) => c.toUpperCase());
@@ -335,6 +335,7 @@ export async function fetchLeaflets(
   let errors = 0;
 
   for (const cc of countries) {
+    if (opts.shouldStop?.()) break;
     const cards = await discoverCountry(cc);
     if (!cards.length) {
       errors++;

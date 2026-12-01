@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/db";
 import { guardAdmin } from "@/lib/admin";
-import { startAdminJob } from "@/lib/jobs";
+import { startAdminJob, requestCancel, MAX_CONCURRENT_JOBS, type JobHandle } from "@/lib/jobs";
 import { recordAudit } from "@/lib/audit";
 import { COUNTRIES } from "@/lib/lidl/catalog";
 import { setFlash } from "./flash";
@@ -26,16 +26,30 @@ function parseDate(raw: FormDataEntryValue | null): Date | null {
   return isNaN(d.getTime()) ? null : d;
 }
 
-// One active background job at a time — enforced by a database lease
-// (src/lib/jobs.ts) so it holds across restarts and replicas.
+// Up to MAX_CONCURRENT_JOBS background jobs at a time — enforced by
+// per-slot database leases (src/lib/jobs.ts) so it holds across restarts
+// and replicas. Cancellation is cooperative via the job handle.
 
 // Jobs that touch every country: starting one is high-impact, so the form
 // must carry an explicit confirmation checkbox (validated here, server-side).
 const CONFIRM_JOBS = new Set(["crawl-all", "leaflets-all", "parkprice"]);
 
-async function runJob(name: string, type: string, scope: string | null, requestedBy: string | null, fn: () => Promise<string>) {
+async function runJob(name: string, type: string, scope: string | null, requestedBy: string | null, fn: (job: JobHandle) => Promise<string>) {
   const started = await startAdminJob({ name, type, scope, requestedBy, fn });
-  if (!started) throw new Error("A background job is already running — wait for it to finish");
+  if (!started) throw new Error(`All ${MAX_CONCURRENT_JOBS} background job slots are busy — wait for one to finish or cancel it`);
+  revalidatePath("/admin");
+}
+
+export async function adminCancelJob(formData: FormData) {
+  try {
+    await guard("jobs");
+    const id = String(formData.get("runId") || "").trim();
+    if (!id) throw new Error("Missing job run id");
+    const ok = await requestCancel(id);
+    setFlash(ok ? "Cancel requested — the job stops at its next checkpoint" : "Could not cancel — the job is not running", ok);
+  } catch (err) {
+    setFlash(err instanceof Error ? err.message : String(err), false);
+  }
   revalidatePath("/admin");
 }
 
@@ -71,21 +85,26 @@ async function runAdminJob(formData: FormData) {
   switch (job) {
     case "crawl-country":
       if (!cc) throw new Error("Country code required");
-      await runJob(`crawl ${cc}`, "crawl", cc, requestedBy, async () => JSON.stringify(await runCrawl({ countries: [cc], source: "admin" })));
+      await runJob(`crawl ${cc}`, "crawl", cc, requestedBy, async (job) =>
+        JSON.stringify(await runCrawl({ countries: [cc], source: "admin", shouldStop: job.cancelled })),
+      );
       break;
     case "crawl-all":
-      await runJob("crawl all countries", "crawl", "all", requestedBy, async () =>
-        JSON.stringify(await runCrawl({ countries: undefined, source: "admin" })),
+      await runJob("crawl all countries", "crawl", "all", requestedBy, async (job) =>
+        JSON.stringify(await runCrawl({ countries: undefined, source: "admin", shouldStop: job.cancelled })),
       );
       break;
     case "leaflets-country":
       if (!cc) throw new Error("Country code required");
-      await runJob(`leaflets ${cc}`, "leaflets", cc, requestedBy, async () =>
-        JSON.stringify(await fetchLeaflets({ countries: [cc] })),
+      await runJob(`leaflets ${cc}`, "leaflets", cc, requestedBy, async (job) =>
+        JSON.stringify(await fetchLeaflets({ countries: [cc], shouldStop: job.cancelled })),
       );
       break;
     case "leaflets-all":
-      await runJob("leaflets all countries", "leaflets", "all", requestedBy, async () => JSON.stringify(await fetchLeaflets()));
+      await runJob("leaflets all countries", "leaflets", "all", requestedBy, async (job) =>
+        JSON.stringify(await fetchLeaflets({ shouldStop: job.cancelled })),
+      );
+      break;
       break;
     case "offers-eval":
       await runJob("re-evaluate leaflet offers", "offers-eval", null, requestedBy, async () =>
@@ -93,11 +112,12 @@ async function runAdminJob(formData: FormData) {
       );
       break;
     case "titles": {
-      await runJob("translate everything", "titles", null, requestedBy, async () => {
+      await runJob("translate everything", "titles", null, requestedBy, async (job) => {
         const { translateEverything } = await import("@/lib/translateAll");
         const lines: string[] = [];
         const r = await translateEverything({
           max,
+          shouldStop: job.cancelled,
           log: (line) => {
             lines.push(line);
             if (lines.length > 40) lines.shift();
@@ -109,28 +129,29 @@ async function runAdminJob(formData: FormData) {
       break;
     }
     case "manuals":
-      await runJob("manuals + descriptions", "manuals", null, requestedBy, async () =>
-        JSON.stringify(await fetchManuals({ maxPerRun: max ?? 150 })),
+      await runJob("manuals + descriptions", "manuals", null, requestedBy, async (job) =>
+        JSON.stringify(await fetchManuals({ maxPerRun: max ?? 150, shouldStop: job.cancelled })),
       );
       break;
     case "images":
-      await runJob("archive images", "images", null, requestedBy, async () =>
-        JSON.stringify(await fetchImages({ maxPerRun: max ?? 400 })),
+      await runJob("archive images", "images", null, requestedBy, async (job) =>
+        JSON.stringify(await fetchImages({ maxPerRun: max ?? 400, shouldStop: job.cancelled })),
       );
       break;
     case "reconcile":
-      await runJob("translation double-check", "reconcile", null, requestedBy, async () =>
-        JSON.stringify(await reconcileTranslations({ limit: max })),
+      await runJob("translation double-check", "reconcile", null, requestedBy, async (job) =>
+        JSON.stringify(await reconcileTranslations({ limit: max, shouldStop: job.cancelled })),
       );
       break;
     case "parkprice": {
       const createMissing = formData.get("createMissing") === "on";
-      await runJob("ParkPrice import", "parkprice", "all", requestedBy, async () => {
+      await runJob("ParkPrice import", "parkprice", "all", requestedBy, async (job) => {
         const { importParkPrice } = await import("@/lib/parkprice");
         const lines: string[] = [];
         const summary = await importParkPrice({
           max: max ?? 300,
           createMissing,
+          shouldStop: job.cancelled,
           log: (line) => {
             lines.push(line);
             if (lines.length > 40) lines.shift();

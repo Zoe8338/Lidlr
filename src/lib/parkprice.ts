@@ -138,6 +138,8 @@ export async function importParkPrice(
     /** create shell products (erpNumber "IAN-<ian>") for pages with no catalog match */
     createMissing?: boolean;
     log?: (s: string) => void;
+    /** cooperative cancellation — checked before each page */
+    shouldStop?: () => boolean;
   } = {},
 ): Promise<ParkPriceSummary> {
   const max = opts.max ?? 1e9;
@@ -203,6 +205,7 @@ export async function importParkPrice(
   };
 
   for (const url of urls) {
+    if (opts.shouldStop?.()) break;
     const key = url.replace(/^https?:\/\/www\.park-price\.com\/en\/product\//, "").split("/")[0];
     // targeted imports always re-fetch (the admin explicitly asked for these pages)
     if (state[key] && !opts.refetch && !targets.length) {

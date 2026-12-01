@@ -25,7 +25,7 @@ async function batchShortTexts(
   return map;
 }
 
-export async function translateEverything(opts: { max?: number; log?: (s: string) => void } = {}): Promise<TranslateAllSummary> {
+export async function translateEverything(opts: { max?: number; log?: (s: string) => void; shouldStop?: () => boolean } = {}): Promise<TranslateAllSummary> {
   const log = opts.log ?? ((s: string) => console.log(`[translate-all] ${s}`));
   const cap = opts.max ?? Number(process.env.TRANSLATE_BACKFILL_PER_RUN || 500);
   const summary: TranslateAllSummary = {
@@ -51,6 +51,7 @@ export async function translateEverything(opts: { max?: number; log?: (s: string
       take,
     });
     for (let i = 0; i < products.length; i += CHUNK) {
+      if (opts.shouldStop?.()) return summary;
       const chunk = products.slice(i, i + CHUNK);
       const map = await translateTitles(chunk.map((p) => p.title));
       for (const p of chunk) {

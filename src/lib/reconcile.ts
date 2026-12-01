@@ -40,7 +40,7 @@ function fixFor(stored: string | null, original: string, googleEn: unknown): str
 }
 
 export async function reconcileTranslations(
-  opts: { limit?: number; dryRun?: boolean } = {},
+  opts: { limit?: number; dryRun?: boolean; shouldStop?: () => boolean } = {},
 ): Promise<ReconcileSummary> {
   const summary: ReconcileSummary = { checked: 0, fixedTitle: 0, fixedDescription: 0, fixedSpecs: 0, failed: 0, dryRun: !!opts.dryRun };
   if (!translationEnabled()) return summary;
@@ -62,6 +62,7 @@ export async function reconcileTranslations(
   cursor = (offset + products.length) % total;
 
   for (let i = 0; i < products.length; i += CHUNK) {
+    if (opts.shouldStop?.()) return summary;
     const chunk = products.slice(i, i + CHUNK);
 
     const titleOut = await batchRequestLines(chunk.map((p) => p.title.slice(0, 300)));

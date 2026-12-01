@@ -157,6 +157,9 @@ async function jobsCheck(): Promise<HealthCheck> {
   if (job.status === "failed") {
     return { key: "jobs", label: "Background jobs", state: "warn", detail: `last job “${job.name}” failed` };
   }
+  if (job.status === "cancelled") {
+    return { key: "jobs", label: "Background jobs", state: "warn", detail: `last job “${job.name}” was cancelled` };
+  }
   return { key: "jobs", label: "Background jobs", state: "ok", detail: `last job “${job.name}” succeeded` };
 }
 

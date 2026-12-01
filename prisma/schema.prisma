@@ -252,22 +252,24 @@ model CrawlRun {
 // Persisted (unlike the old process-local status) so job history survives
 // restarts and stays consistent across app replicas.
 model JobRun {
-  id          String    @id
-  type        String
-  name        String
-  scope       String?
-  requestedBy String?
-  status      String    @default("running") // running | succeeded | failed
-  startedAt   DateTime  @default(now())
-  finishedAt  DateTime?
-  detail      String?
-  error       String?
+  id                String    @id
+  type              String
+  name              String
+  scope             String?
+  requestedBy       String?
+  status            String    @default("running") // running | succeeded | failed | cancelled
+  cancelRequestedAt DateTime?
+  startedAt         DateTime  @default(now())
+  finishedAt        DateTime?
+  detail            String?
+  error             String?
 
   @@index([startedAt])
 }
 
-// Single-row lease that locks admin job execution in the database, so the
-// "one job at a time" rule holds across restarts and multiple app replicas.
+// Per-slot lease rows (admin-0 … admin-<N-1>) that gate concurrent admin job
+// execution in the database, so the "max N jobs at a time" rule holds across
+// restarts and multiple app replicas.
 model JobLock {
   key     String    @id
   runId   String?

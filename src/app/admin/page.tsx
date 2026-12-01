@@ -13,6 +13,7 @@ import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
 import { systemHealth, type HealthCheck } from "@/lib/health";
 import { recentJobRuns } from "@/lib/jobs";
 import {
+  adminCancelJob,
   adminCancelNotification,
   adminCleanOrphans,
   adminCreateLeaflet,
@@ -155,17 +156,27 @@ function HealthPanel({ checks }: { checks: HealthCheck[] }) {
 
 function JobRunsTable({ runs }: { runs: Awaited<ReturnType<typeof recentJobRuns>> }) {
   if (!runs.length) return <div className="meta">No jobs have run yet.</div>;
+  const badgeColor = (r: Awaited<ReturnType<typeof recentJobRuns>>[number]) =>
+    r.status === "failed" ? "crimson" : r.status === "succeeded" ? "#1a7f37" : r.status === "cancelled" ? "#6b7280" : r.status === "cancelling" ? "#b58105" : undefined;
   return (
     <div style={{ display: "grid", gap: 8 }}>
       {runs.map((r) => (
         <div key={r.id} className="card" style={{ padding: "10px 14px", display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
           <strong>{r.name}</strong>
-          <span className="badge" style={{ color: r.status === "failed" ? "crimson" : r.status === "succeeded" ? "#1a7f37" : undefined }}>
+          <span className="badge" style={{ color: badgeColor(r) }}>
             {r.stale ? "stale" : r.status}
           </span>
           <span className="meta">by {r.requestedBy ?? "—"}</span>
           <span className="meta">started {fmtDateTime(r.startedAt)}</span>
           {r.finishedAt ? <span className="meta">finished {fmtDateTime(r.finishedAt)}</span> : <span className="meta">running…</span>}
+          {r.status === "running" || r.status === "cancelling" ? (
+            <form action={adminCancelJob}>
+              <input type="hidden" name="runId" value={r.id} />
+              <button className="button danger" type="submit" style={{ padding: "4px 12px", fontSize: 12 }}>
+                {r.status === "cancelling" ? "Cancelling…" : "Cancel"}
+              </button>
+            </form>
+          ) : null}
           {r.detail || r.error ? (
             <code className="meta" style={{ flex: "1 1 100%", wordBreak: "break-all", whiteSpace: "pre-wrap" }}>
               {(r.detail || r.error)?.slice(0, 400)}

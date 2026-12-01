@@ -11,6 +11,8 @@ export type CrawlOptions = {
   brands?: string[];
   source?: string;
   maxItemsPerBrand?: number;
+  /** cooperative cancellation — checked before each country */
+  shouldStop?: () => boolean;
 };
 
 export type CrawlSummary = {
@@ -252,6 +254,7 @@ export async function runCrawl(opts: CrawlOptions = {}): Promise<CrawlSummary> {
   const seen = new Set<string>();
 
   for (const cc of countriesToCrawl) {
+    if (opts.shouldStop?.()) break;
     countries++;
     const countryItems: LidlItem[] = [];
     for (const brand of brandsToCrawl) {

@@ -306,7 +306,13 @@ so the dashboard stays unlisted). It has six tabs:
   and **Import from ParkPrice** (walks park-price.com politely, matches its
   pages to our products via Lidl IAN, fills English titles/images and imports
   manual PDFs — resumable, default 300 pages per run, custom limit allowed).
-  Jobs run in the background and keep running after you close the page.
+  Up to **4 background jobs run concurrently** (`MAX_CONCURRENT_JOBS`), each
+  holding one of the per-slot DB leases; a 5th start is rejected until a slot
+  frees up. Running jobs can be **cancelled** from the Jobs tab (or the
+  Overview's job list) — cancellation is cooperative, so the job stops at its
+  next per-country/per-product/per-chunk checkpoint and its partial result is
+  kept in the run's detail. Jobs run in the background and keep running after
+  you close the page.
 - **Leaflets** — country buttons (like the public archive page), then the
   chosen country's leaflets grouped by year → month. Every field is editable
   (name, title, flyer ID, country, validity dates, cover/PDF/view URLs, pages,

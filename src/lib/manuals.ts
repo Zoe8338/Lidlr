@@ -218,7 +218,7 @@ function preferredUrls(listings: { id: number; url: string | null; countryCode: 
 export type ManualSummary = { products: number; manuals: number; stored: number; errors: number };
 
 export async function fetchManuals(
-  opts: { countries?: string[]; maxPerRun?: number } = {},
+  opts: { countries?: string[]; maxPerRun?: number; shouldStop?: () => boolean } = {},
 ): Promise<ManualSummary> {
   const perRun = Math.max(0, opts.maxPerRun ?? MAX_PER_RUN);
   const wanted = opts.countries?.map((c) => c.toUpperCase());
@@ -247,6 +247,7 @@ export async function fetchManuals(
 
   for (const product of candidates) {
     if (checked >= perRun) break;
+    if (opts.shouldStop?.()) break;
     checked++;
     let found: ParsedManual[] = [];
     let pageHtml: string | null = null;
