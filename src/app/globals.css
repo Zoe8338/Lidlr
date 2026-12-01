@@ -465,6 +465,15 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
   }
 }
 
+/* Error & not-found pages */
+.error-page { max-width: 640px; margin: 48px auto 72px; text-align: center; padding: 0 8px; }
+.error-page .error-code { font-size: 56px; font-weight: 800; color: var(--accent); letter-spacing: -2px; line-height: 1; }
+.error-page h1 { font-size: 26px; margin: 14px 0 10px; }
+.error-page p { color: var(--muted); line-height: 1.65; margin: 0 auto 22px; max-width: 480px; }
+.error-actions { display: flex; gap: 10px; justify-content: center; align-items: center; flex-wrap: wrap; }
+.error-actions .button { padding: 8px 16px; font-size: 13.5px; }
+.error-page .meta { color: var(--muted); font-size: 12px; margin-top: 18px; }
+
 /* Health check spinner (admin Overview, while checks run in the background) */
 .health-spinner {
   display: inline-block;
