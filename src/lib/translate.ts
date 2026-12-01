@@ -13,6 +13,13 @@ const CACHE = new Map<string, string | null>();
 const BATCH = 10;
 let lastWarn = 0;
 
+// last reason a sidecar request failed (null while requests succeed) —
+// surfaced by callers (translate-everything probe, health checks)
+let lastSidecarError: string | null = null;
+export function sidecarError(): string | null {
+  return lastSidecarError;
+}
+
 const LIBRE_URL = process.env.LIBRETRANSLATE_URL?.trim().replace(/\/$/, "");
 const LIBRE_KEY = process.env.LIBRETRANSLATE_API_KEY?.trim() || undefined;
 
@@ -43,22 +50,37 @@ function parseLibre(j: unknown, perLine: number): string[] | null {
 }
 
 async function libreOnce(q: string[]): Promise<string[]> {
-  const r = await fetch(`${LIBRE_URL}/translate`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      q,
-      source: "auto",
-      target: TARGET,
-      format: "text",
-      ...(LIBRE_KEY ? { api_key: LIBRE_KEY } : {}),
-    }),
-    signal: AbortSignal.timeout(60000),
-  });
-  if (r.status === 429 || r.status >= 500) throw Object.assign(new Error(`http:${r.status}`), { rate: true });
-  if (!r.ok) throw Object.assign(new Error(`http:${r.status}`), { rate: false });
+  let r: Response;
+  try {
+    r = await fetch(`${LIBRE_URL}/translate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        q,
+        source: "auto",
+        target: TARGET,
+        format: "text",
+        ...(LIBRE_KEY ? { api_key: LIBRE_KEY } : {}),
+      }),
+      signal: AbortSignal.timeout(60000),
+    });
+  } catch (e) {
+    lastSidecarError = `${LIBRE_URL} unreachable (${e instanceof Error ? e.message : e}) — is the lidlr-translate container up?`;
+    throw e;
+  }
+  if (r.status === 429 || r.status >= 500) {
+    lastSidecarError = `HTTP ${r.status} from ${LIBRE_URL}`;
+    throw Object.assign(new Error(`http:${r.status}`), { rate: true });
+  }
+  if (!r.ok) {
+    lastSidecarError = `HTTP ${r.status} from ${LIBRE_URL}`;
+    throw Object.assign(new Error(`http:${r.status}`), { rate: false });
+  }
   const out = parseLibre(await r.json(), q.length);
-  if (out) return out;
+  if (out) {
+    lastSidecarError = null;
+    return out;
+  }
   throw Object.assign(new Error("shape"), { rate: false });
 }
 

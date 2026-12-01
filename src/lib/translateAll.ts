@@ -4,7 +4,7 @@
 // with a NULL English value are touched, and identical source strings are
 // translated once and written back everywhere they occur.
 import { prisma } from "./db.ts";
-import { translateTitles, translateText, translationEnabled } from "./translate.ts";
+import { translateTitles, translateTitle, translateText, translationEnabled, sidecarError } from "./translate.ts";
 
 const CHUNK = 80; // -> batches of 10 lines per request inside translate.ts
 
@@ -40,7 +40,20 @@ export async function translateEverything(opts: { max?: number; countries?: stri
     promos: { done: 0 },
     offerTitles: { done: 0 },
   };
-  if (!translationEnabled()) return summary;
+  if (!translationEnabled()) {
+    log("translation is disabled (AUTO_TRANSLATE / LIBRETRANSLATE_URL) — nothing done.");
+    return summary;
+  }
+
+  // probe the sidecar once with a tiny real request: if it does not answer,
+  // every batch below would fail silently and the run would waste 15+ minutes
+  // producing zeros
+  const probe = await translateTitle("Batterien nicht im Lieferumfang enthalten");
+  if (!probe) {
+    log(`Sidecar did not answer a test request — nothing was translated. ${sidecarError() ?? ""}`.trim());
+    log("Check the Translation sidecar health tile on the Overview tab, `docker ps | grep lidlr-translate` and `docker logs --tail 50 lidlr-translate`. On first start the sidecar downloads its models for a few minutes and fails until done.");
+    return summary;
+  }
 
   // --- 1. product titles -----------------------------------------------------
   const titleTotal = await prisma.product.count({ where: { titleEn: null, ...productScope } });
@@ -156,5 +169,13 @@ export async function translateEverything(opts: { max?: number; countries?: stri
     }
   }
 
+  if (
+    summary.titles.total + summary.descriptions.total + summary.specs.total > 0 &&
+    summary.titles.done + summary.descriptions.done + summary.specs.done === 0
+  ) {
+    log(
+      `WARNING: ${summary.titles.total + summary.descriptions.total + summary.specs.total} rows needed translation but none succeeded. Last sidecar error: ${sidecarError() ?? "unknown"}. Originals were kept and will be retried by the next pass.`,
+    );
+  }
   return summary;
 }
