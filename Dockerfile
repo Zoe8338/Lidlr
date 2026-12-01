@@ -4,10 +4,14 @@
 FROM node:22-alpine
 
 WORKDIR /app
-# some Lidl sites (e.g. .pl) send oversized response headers — default is 16 kB
+# some Lidl sites (e.g. .pl) send oversized response headers — the app's own
+# outbound calls handle that per-request (maxHeaderSize in src/lib/manuals.ts),
+# so the process-wide inbound allowance stays modest: 256 kB instead of the
+# 1 MB previously set here, which allowed header-based memory exhaustion on
+# the public HTTP server.
 ENV NODE_ENV=production \
     DATABASE_URL=file:/app/data/lidlr.db \
-    NODE_OPTIONS=--max-http-header-size=1048576
+    NODE_OPTIONS=--max-http-header-size=262144
 
 COPY package.json package-lock.json ./
 COPY prisma ./prisma

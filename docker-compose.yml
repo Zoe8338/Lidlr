@@ -1,6 +1,6 @@
 # One-command on-prem deploy:  docker compose up -d --build
 # Server-side update later:    ./update.sh
-# Then open http://localhost:3000
+# Then open http://localhost:3000 (or your reverse-proxy hostname)
 services:
   lidlr:
     build: .
@@ -9,7 +9,10 @@ services:
     depends_on:
       - libretranslate
     ports:
-      - "3000:3000"
+      # Bound to loopback by default: the app is meant to sit behind a local
+      # reverse proxy (caddy/nginx) that terminates TLS. To expose it directly
+      # on all interfaces instead, set LIDLR_BIND=0.0.0.0 in your .env.
+      - "${LIDLR_BIND:-127.0.0.1}:3000:3000"
     volumes:
       - lidlr-data:/app/data
     environment:
@@ -28,8 +31,11 @@ services:
       # 24 h double-check pass: re-translates a rotating batch through the
       # provider chain and fixes stored values that don't match.
       RECONCILE_LIMIT: "${RECONCILE_LIMIT:-}"
-      # Session signing secret. Leave empty to auto-generate and persist one
-      # in the data volume, or set your own random string.
+      # Session signing secret. REQUIRED since the security hardening: the app
+      # refuses to start without it (it is the key that encrypts stored
+      # WhatsApp credentials, so it must not live next to the database).
+      # Generate one with:  openssl rand -hex 32
+      # For Docker secrets instead, set AUTH_SECRET_FILE to the mounted file.
       AUTH_SECRET: "${AUTH_SECRET:-}"
       # Email for login codes + notifications: set SMTP_* (your own mail server)
       # or RESEND_API_KEY (resend.com). With neither, codes are shown in the UI.
@@ -56,20 +62,41 @@ services:
       # Admin dashboard (/admin): comma-separated emails allowed to use it.
       # Empty = dashboard disabled (its route returns 404 to everyone).
       ADMIN_EMAILS: "${ADMIN_EMAILS:-}"
+      # Optional least-privilege admin roles ("you@x=super,ops@x=operations").
+      # When set, every admin needs an explicit valid mapping — unmapped or
+      # invalid roles get NO access. Unset = all ADMIN_EMAILS are super admins.
+      ADMIN_ROLES: "${ADMIN_ROLES:-}"
+    security_opt:
+      - no-new-privileges
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    cpus: 2.0
 
 
   # The only translation engine — LibreTranslate self-hosted, all on your
   # own box, no external requests, no API keys. First start downloads the
   # language models (~5 min, ~2 GB disk); they persist in the lt-models
-  # volume.
+  # volume. Version is PINNED — bump deliberately after testing.
   libretranslate:
-    image: libretranslate/libretranslate:latest
+    image: libretranslate/libretranslate:1.10.0
     container_name: lidlr-translate
     restart: unless-stopped
-    # the image's non-root user can't chown a freshly created named volume
-    # (PermissionError on .../argos-translate/packages) — run as root; the
-    # service has no published ports, so it stays internal to the compose net
+    # The image's non-root user can't write a freshly created named volume
+    # (root-owned until first mount) — PermissionError on
+    # .../argos-translate/packages. The service therefore still runs as root
+    # but with ALL capabilities dropped and no privilege escalation, it has
+    # no published ports, and it stays internal to the compose network.
+    # To go fully non-root: pre-create the volume, then
+    #   docker run --rm -v lidlr_lt-models:/v alpine chown -R 1032:1032 /v
+    # and set user: "1032:1032" here.
     user: "0:0"
+    security_opt:
+      - no-new-privileges
+    cap_drop:
+      - ALL
+    mem_limit: 4g
+    cpus: 4.0
     environment:
       LT_DISABLE_WEB_UI: "true"
       LT_UPDATE_MODELS: "false"

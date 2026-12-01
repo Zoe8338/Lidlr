@@ -54,6 +54,11 @@ manually with `npm run images`, and as part of `npm run repair`.
 ## One-command on-prem deploy (Docker)
 
 ```bash
+# REQUIRED since the security hardening: the app refuses to start without it.
+# 32+ random characters; this key signs sessions AND encrypts stored WhatsApp
+# provider credentials, so back it up (it must never live in the data volume
+# next to the database).
+echo 'AUTH_SECRET='"$(openssl rand -hex 32)" >> .env
 docker compose up -d --build
 ```
 
@@ -75,8 +80,42 @@ docker compose exec lidlr npm run crawl -- --countries=DE,FR --max=200
 ```
 
 Pulls the newest commit from this repo, rebuilds the image, restarts the
-container and prunes the old image. The database and session secret live in the
-`lidlr-data` volume, so nothing is lost on update.
+container and prunes the old image. The database lives in the `lidlr-data`
+volume, so nothing is lost on update.
+
+### Secrets
+
+- `AUTH_SECRET` (required in production): 32+ random characters
+  (`openssl rand -hex 32`). Signs login sessions and derives the AES-256-GCM
+  key that encrypts stored WhatsApp provider credentials. Earlier versions
+  auto-generated this secret into `data/auth-secret`; the app now **refuses to
+  start** without `AUTH_SECRET` (or `AUTH_SECRET_FILE` pointing at a mounted
+  Docker secret). To keep existing sessions and stored credentials working,
+  copy the contents of `data/auth-secret` into `AUTH_SECRET` yourself:
+  `docker compose exec lidlr cat /app/data/auth-secret` and paste it into your
+  `.env` (never commit or log it). Rotating the secret invalidates sessions
+  and requires re-saving WhatsApp provider credentials.
+- `CRAWL_SECRET`: gates `POST /api/crawl` and `POST /api/leaflets`
+  (send as `x-crawl-secret`). Alternatively create admin API keys with the
+  `crawl` or `leaflets` scope in the dashboard (Bearer authorization).
+- Rate limiting trusts `X-Forwarded-For` only with `TRUST_PROXY=1` — set it
+  only when your reverse proxy overwrites that header.
+
+### Schema changes
+
+The entrypoint backs the database up (`lidlr.db.pre-schema.bak`) and runs
+`prisma db push` **without** `--accept-data-loss`: additive changes apply
+automatically; destructive changes abort startup with your data untouched.
+To apply a destructive schema change deliberately, connect to the server,
+review it, take a fresh backup, and run
+`docker compose exec lidlr npx prisma db push --accept-data-loss` yourself.
+
+### Security testing
+
+`npm run test` type-checks and runs the offline security suite
+(`scripts/security-check.mjs`): path-traversal, crawl-API validation,
+fail-closed admin roles, rate-limiter bounds, SSRF IP classification, image
+signature checks and CSP/deployment policy assertions.
 
 ## Command reference
 
@@ -293,7 +332,12 @@ fetch from), `ENABLE_HSTS` (send HSTS once HTTPS is fully deployed),
 ### Admin dashboard
 
 Set `ADMIN_EMAILS="you@example.com"` (comma-separated for more than one) in
-`.env` and rebuild (`sudo docker compose up -d --build`). After signing in with
+`.env` and rebuild (`sudo docker compose up -d --build`). Optionally set
+`ADMIN_ROLES="you@example.com=super,ops@example.com=operations"` for
+least-privilege roles (`super`, `operations`, `catalogue`, `support`): when
+set, every admin needs an explicit valid mapping — unmapped or invalid entries
+get **no** dashboard capabilities (fail-closed). Unset, all `ADMIN_EMAILS`
+are super admins. After signing in with
 a login code sent to one of those addresses your **email chip in the header
 becomes the entry point**: click your own email to open the dashboard at
 `/admin` (the chip looks the same and there is no separate "Admin" nav link,
@@ -407,7 +451,11 @@ curl -X POST http://localhost:3000/api/crawl \
 ```
 
 (Protect with `CRAWL_SECRET` in `.env` (min 16 chars); without it, the
-endpoint **refuses to run** — ingestion is fail-closed.)
+endpoint **refuses to run** — ingestion is fail-closed. The body must name an
+explicit scope — `countries` or `"all":true` — and only known country codes
+and brand slugs; malformed JSON, unknown fields and empty scopes return
+HTTP 400. One crawl runs at a time; overlapping calls get HTTP 409 and all
+authentication methods are rate-limited.)
 
 ## Pages
 

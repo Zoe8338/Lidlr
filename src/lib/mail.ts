@@ -71,10 +71,10 @@ export async function sendLoginCode(to: string, code: string): Promise<boolean> 
     return false;
   }
   const subject = `Lidlr login code: ${code}`;
-  const text = `Your Lidlr login code is ${code}. It is valid for 15 minutes.\n\nRequested from ${siteUrl()}. If this wasn't you, ignore this email.`;
+  const text = `Your Lidlr login code is ${code}. It is valid for 10 minutes.\n\nRequested from ${siteUrl()}. If this wasn't you, ignore this email.`;
   const html = `
 <p style="font-size:16px">Your Lidlr login code is:</p>
 <p style="font-size:32px;font-weight:800;letter-spacing:6px">${code}</p>
-<p style="color:#66768a">Valid for 15 minutes. Requested from ${siteUrl()}.<br/>If this wasn't you, ignore this email.</p>`;
+<p style="color:#66768a">Valid for 10 minutes. Requested from ${siteUrl()}.<br/>If this wasn't you, ignore this email.</p>`;
   return sendMail(to, subject, text, html);
 }

@@ -10,6 +10,7 @@ import { startAdminJob, requestCancel, MAX_CONCURRENT_JOBS, type JobHandle } fro
 import { recordAudit } from "@/lib/audit";
 import { COUNTRIES } from "@/lib/lidl/catalog";
 import { setFlash } from "./flash";
+import { assertInside, leafletDir, leafletPdfPath, validateId } from "@/lib/paths";
 
 function guard(cap: string) {
   return guardAdmin(cap);
@@ -105,7 +106,6 @@ async function runAdminJob(formData: FormData) {
         JSON.stringify(await fetchLeaflets({ shouldStop: job.cancelled, onProgress: job.progress })),
       );
       break;
-      break;
     case "offers-eval":
       await runJob("re-evaluate leaflet offers", "offers-eval", null, requestedBy, async () =>
         `${await evaluateLeafletOffers()} notifications created`,
@@ -187,17 +187,31 @@ async function runAdminJob(formData: FormData) {
 }
 
 // ---- Leaflet helpers -------------------------------------------------------
-
-function leafletDir(cc: string): string {
-  return path.join(dataDir(), "leaflets", cc);
-}
-
-function leafletPdfPath(cc: string, flyerId: string): string {
-  return path.join(leafletDir(cc), `${flyerId}.pdf`);
-}
+//
+// All leaflet filesystem paths go through src/lib/paths.ts, which validates
+// IDs against ^[A-Za-z0-9_-]{1,64}$ and verifies the resolved path stays
+// inside DATA_DIR/leaflets (symlink-aware). A malicious flyerId can never
+// read, write, move or delete files outside that directory.
 
 function maxPdfMb(): number {
   return Number(process.env.LEAFLET_MAX_PDF_MB || 60);
+}
+
+// Upload concurrency: at most MAX_UPLOADS PDFs held in memory at once, so
+// simultaneous uploads cannot exhaust the heap. Requests queue instead of
+// being read into memory while the limit is reached.
+const MAX_UPLOADS = 2;
+let activeUploads = 0;
+const uploadQueue: (() => void)[] = [];
+async function withUploadSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeUploads >= MAX_UPLOADS) await new Promise<void>((r) => uploadQueue.push(r));
+  activeUploads++;
+  try {
+    return await fn();
+  } finally {
+    activeUploads--;
+    uploadQueue.shift()?.();
+  }
 }
 
 function strOrNull(raw: FormDataEntryValue | null, max = 500): string | null {
@@ -214,6 +228,7 @@ function intOrNull(raw: FormDataEntryValue | null): number | null {
 
 // Saves a PDF buffer as the archived copy for a leaflet (used by upload + create).
 async function storePdfBuffer(cc: string, flyerId: string, buf: Buffer): Promise<{ sha256: string; sizeBytes: number }> {
+  validateId(flyerId, "flyer id");
   if (buf.subarray(0, 5).toString() !== "%PDF-") throw new Error("Not a PDF file (missing %PDF- header)");
   if (buf.length > maxPdfMb() * 1024 * 1024) throw new Error(`PDF larger than ${maxPdfMb()} MB`);
   fs.mkdirSync(leafletDir(cc), { recursive: true });
@@ -256,6 +271,7 @@ async function downloadPdfFromUrl(url: string): Promise<Buffer> {
 // The one PDF source for set/create: an uploaded file wins; otherwise the
 // selected server PDF; otherwise a pasted link is downloaded by the server.
 async function pdfSource(formData: FormData, cc: string, flyerId: string): Promise<{ sha256: string; sizeBytes: number } | null> {
+  validateId(flyerId, "flyer id");
   const uploaded = await pdfFromForm(formData);
   if (uploaded) return storePdfBuffer(cc, flyerId, uploaded);
   const src = path.basename(String(formData.get("src") || ""));
@@ -270,6 +286,8 @@ function leafletFields(formData: FormData) {
   return {
     name: String(formData.get("name") || "").trim().slice(0, 200),
     title: strOrNull(formData.get("title"), 200),
+    // Strict allowlist (^\[A-Za-z0-9_-]{1,64}$): traversal, absolute paths,
+    // encoded sequences and null bytes are rejected, not sanitized.
     flyerId: String(formData.get("flyerId") || "").trim().slice(0, 64),
     countryCode: String(formData.get("countryCode") || "").trim().toUpperCase().slice(0, 2),
     validFrom: parseDate(formData.get("validFrom")),
@@ -289,7 +307,11 @@ function leafletFields(formData: FormData) {
 async function pdfFromForm(formData: FormData): Promise<Buffer | null> {
   const f = formData.get("pdf");
   if (!(f instanceof File) || f.size === 0) return null;
-  return Buffer.from(await f.arrayBuffer());
+  // Size is enforced BEFORE the file is read into memory, so an oversized
+  // upload never allocates its bytes; a global semaphore bounds concurrent
+  // in-memory PDFs.
+  if (f.size > maxPdfMb() * 1024 * 1024) throw new Error(`PDF larger than ${maxPdfMb()} MB`);
+  return withUploadSlot(async () => Buffer.from(await f.arrayBuffer()));
 }
 
 export async function adminSaveLeaflet(formData: FormData) {
@@ -303,6 +325,8 @@ export async function adminSaveLeaflet(formData: FormData) {
     if (!f.name) throw new Error("Name is required");
     if (!/^[A-Z]{2}$/.test(f.countryCode)) throw new Error("Country code must be two letters (e.g. PT)");
     if (!f.flyerId) throw new Error("Flyer ID is required");
+    validateId(f.flyerId, "flyer id");
+    if (prev.pdfStored) validateId(prev.flyerId, "flyer id");
 
     // If the PDF was archived and its location key changed, move the file too.
     if (prev.pdfStored && (prev.countryCode !== f.countryCode || prev.flyerId !== f.flyerId)) {
@@ -340,6 +364,7 @@ export async function adminCreateLeaflet(formData: FormData) {
     const f = leafletFields(formData);
     if (!f.name) throw new Error("Name is required");
     if (!/^[A-Z]{2}$/.test(f.countryCode)) throw new Error("Country code must be two letters (e.g. PT)");
+    if (f.flyerId) validateId(f.flyerId, "flyer id");
     const flyerId = f.flyerId || randomUUID();
     // uploaded file wins; else server PDF; else a pasted link is downloaded
     const pdf = await pdfSource(formData, f.countryCode, flyerId);
@@ -362,7 +387,9 @@ export async function adminCreateLeaflet(formData: FormData) {
 // Copies (if another leaflet uses the file) or renames (if unclaimed) an
 // existing server PDF into place for a leaflet, returning its hash + size.
 async function adoptServerPdf(cc: string, src: string, flyerId: string): Promise<{ sha256: string; sizeBytes: number }> {
-  const from = path.join(leafletDir(cc), src);
+  validateId(flyerId, "flyer id");
+  if (!/^[A-Za-z0-9._-]{1,80}\.pdf$/i.test(src) || src.includes("..")) throw new Error("Invalid source file");
+  const from = assertInside(leafletDir(cc), path.join(leafletDir(cc), src));
   if (!fs.existsSync(from)) throw new Error("That file is no longer on the server");
   const to = leafletPdfPath(cc, flyerId);
   const claimedBy = await prisma.leaflet.findFirst({
@@ -420,7 +447,8 @@ export async function adminDeleteMedia(formData: FormData) {
     } else if (kind === "leaflet") {
       const cc = String(formData.get("cc") || "").toUpperCase();
       if (!/^[A-Z]{2}$/.test(cc)) throw new Error("Country code required");
-      const p = path.join(dataDir(), "leaflets", cc, file);
+      if (!/^[A-Za-z0-9._-]{1,80}\.pdf$/i.test(file) || file.includes("..")) throw new Error("Invalid file name");
+      const p = assertInside(leafletDir(cc), path.join(leafletDir(cc), file));
       if (!fs.existsSync(p)) throw new Error("File not found");
       fs.rmSync(p);
       const flyerId = file.replace(/\.pdf$/, "");
@@ -461,11 +489,11 @@ export async function adminDeleteLeaflet(formData: FormData) {
   const leaflet = await prisma.leaflet.findUnique({ where: { id } });
   if (!leaflet) return;
   if (leaflet.pdfStored) {
-    const file = path.join(dataDir(), "leaflets", leaflet.countryCode, `${leaflet.flyerId}.pdf`);
     try {
+      const file = leafletPdfPath(leaflet.countryCode, leaflet.flyerId);
       fs.rmSync(file, { force: true });
     } catch {
-      // file already gone — fine
+      // invalid stored id or file already gone — fine
     }
   }
   await prisma.leaflet.delete({ where: { id } });

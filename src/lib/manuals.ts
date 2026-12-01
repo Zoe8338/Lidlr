@@ -4,6 +4,7 @@ import https from "node:https";
 import path from "node:path";
 import { prisma } from "./db.ts";
 import { IMAGE_HOST_SUFFIXES, safeFetch } from "./net.ts";
+import { assertInside } from "./paths.ts";
 import { parseDetails } from "./lidl/details.ts";
 import { translateText, translateTitles, translationEnabled } from "./translate.ts";
 
@@ -57,13 +58,37 @@ function decodeEntities(s: string): string {
     .trim();
 }
 
+// Product/listing page fetches. URLs come from stored listings, but they are
+// still validated against the Lidl host allowlist, size-capped and timed out —
+// the same outbound policy as safeFetch, with a per-request maxHeaderSize so
+// oversized Lidl response headers (e.g. .pl) don't need a process-wide setting.
+const MAX_HTML_BYTES = 5 * 1024 * 1024;
+
+function pageHostAllowed(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && IMAGE_HOST_SUFFIXES.some((s) => {
+      const h = u.hostname.toLowerCase().replace(/\.$/, "");
+      return h === s || h.endsWith(`.${s}`);
+    });
+  } catch {
+    return false;
+  }
+}
+
 async function fetchText(url: string): Promise<string | null> {
+  if (!pageHostAllowed(url)) return null;
   try {
     const r = await fetch(url, {
       headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml" },
+      signal: AbortSignal.timeout(30_000),
     });
     if (!r.ok) return null;
-    return await r.text();
+    const len = Number(r.headers.get("content-length") || 0);
+    if (len > MAX_HTML_BYTES) return null;
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length > MAX_HTML_BYTES) return null;
+    return buf.toString("utf8");
   } catch (e) {
     // some Lidl sites (e.g. .pl) send oversized response headers which exceed
     // Node's default fetch limit — retry through node:https without it
@@ -84,7 +109,16 @@ function httpsGetText(url: string): Promise<string | null> {
           return;
         }
         const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
+        let total = 0;
+        res.on("data", (c: Buffer) => {
+          total += c.length;
+          if (total > MAX_HTML_BYTES) {
+            res.destroy();
+            resolve(null);
+            return;
+          }
+          chunks.push(c);
+        });
         res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
       })
       .on("error", () => resolve(null));
@@ -330,7 +364,13 @@ export async function fetchManuals(
 export async function readManualFile(manualId: number): Promise<{ buf: Buffer; title: string } | null> {
   const m = await prisma.manual.findUnique({ where: { id: manualId } });
   if (!m?.stored || !m.storedPath) return null;
-  const file = path.join(dataDir(), m.storedPath);
+  let file: string;
+  try {
+    // Containment-checked: a tampered/legacy storedPath can never escape DATA_DIR.
+    file = assertInside(dataDir(), path.join(dataDir(), m.storedPath));
+  } catch {
+    return null;
+  }
   try {
     return { buf: fs.readFileSync(file), title: m.title || m.erpNumber };
   } catch {

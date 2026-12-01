@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { prisma } from "./db.ts";
 import { IMAGE_HOST_SUFFIXES, safeFetch } from "./net.ts";
+import { imagePath } from "./paths.ts";
 
 // Product images are archived into DATA_DIR/images and served from the app
 // (e.g. /api/images/<sha256>.jpeg) so they survive Lidl deleting products.
@@ -71,12 +72,33 @@ export async function archiveImage(url: string): Promise<string | null> {
   }
 }
 
+// Magic-byte signature check: files are only served with a MIME type their
+// actual content confirms, so an HTML/script payload saved under an image
+// name can never be served as an image.
+export function detectImageType(buf: Buffer): string | null {
+  if (buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.subarray(0, 8).toString("hex") === "89504e470d0a1a0a") return "image/png";
+  if (buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  if (buf.subarray(0, 3).toString("ascii") === "GIF") return "image/gif";
+  if (buf.subarray(4, 8).toString("ascii") === "ftyp" && buf.subarray(8, 12).toString("ascii").includes("avif")) return "image/avif";
+  return null;
+}
+
 export function readStoredImage(name: string): { body: Uint8Array; type: string } | null {
   if (!/^[a-f0-9]{64}\.(jpg|jpeg|png|webp|gif|avif)$/i.test(name)) return null;
-  const file = path.join(imagesDir(), name);
+  let file: string;
+  try {
+    file = imagePath(name);
+  } catch {
+    return null;
+  }
   if (!existsSync(file)) return null;
   try {
-    return { body: new Uint8Array(readFileSync(file)), type: imageMime(name) };
+    const buf = readFileSync(file);
+    const type = detectImageType(buf);
+    if (!type) return null;
+    return { body: new Uint8Array(buf), type };
   } catch {
     return null;
   }

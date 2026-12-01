@@ -4,6 +4,7 @@ import { currentUser } from "@/lib/auth";
 import { isAdminEmail } from "@/lib/admin";
 import { logout } from "@/app/actions";
 import { ThemeToggle } from "@/components/ThemeToggle";
+import { THEME_SCRIPT } from "@/lib/themeScript";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -43,8 +44,6 @@ export const viewport: Viewport = {
     { media: "(prefers-color-scheme: dark)", color: "#101318" },
   ],
 };
-
-const THEME_SCRIPT = `(function(){try{var t=localStorage.getItem("lidlr_theme");if(t!=="light"&&t!=="dark"){t=window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.dataset.theme=t;}catch(e){}})()`;
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
   const user = await currentUser();

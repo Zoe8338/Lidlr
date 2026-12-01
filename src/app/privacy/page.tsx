@@ -126,8 +126,8 @@ export default function PrivacyPage() {
       <h2 className="section">How long do we keep it?</h2>
       <ul style={{ lineHeight: 1.7 }}>
         <li>
-          <strong>One-time sign-in codes</strong> are stored only as a hash, expire after 15 minutes, and are
-          deleted immediately after use or expiry.
+          <strong>One-time sign-in codes</strong> are stored only as a hash, expire after 10 minutes, and stop
+          working the moment they are used. Used and expired codes are deleted from the database within 24 hours.
         </li>
         <li>
           <strong>Account data</strong> (email, alert preferences, tracked products, notifications) is kept until

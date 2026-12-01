@@ -7,6 +7,7 @@
     "build": "prisma generate && next build",
     "start": "next start",
     "lint": "next lint",
+    "test": "tsc --noEmit && ./scripts/security-check.sh",
     "db:push": "prisma db push",
     "crawl": "node scripts/crawl.mjs",
     "parkprice": "node scripts/parkprice.mjs",

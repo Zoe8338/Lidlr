@@ -13,25 +13,69 @@ const MAX_CODE_ATTEMPTS = 5;
 const CODE_LENGTH = 8;
 
 let cachedSecret: Buffer | null = null;
+let productionSecretChecked = false;
+
+// Resolves the server secret. In production an externally managed secret is
+// REQUIRED: AUTH_SECRET (env) or AUTH_SECRET_FILE (Docker secrets file path).
+// The old behaviour of auto-generating a secret and storing it next to the
+// SQLite database would co-locate the AES key with the ciphertext it protects,
+// so it now only exists in non-production (dev) environments.
+export function resolveAuthSecret(
+  env: { AUTH_SECRET?: string; AUTH_SECRET_FILE?: string; NODE_ENV?: string; DATA_DIR?: string },
+  readFile: (p: string) => string,
+  writeFile: (p: string, data: string) => void,
+  mkDir: (p: string, opts?: { recursive?: boolean }) => void,
+  exists: (p: string) => boolean,
+  randomHex: () => string,
+): Buffer {
+  const production = env.NODE_ENV === "production";
+  const fromEnv = env.AUTH_SECRET?.trim();
+  if (fromEnv) {
+    if (fromEnv.length < 32) throw new Error("AUTH_SECRET must be at least 32 characters");
+    return Buffer.from(fromEnv, "utf8");
+  }
+  const secretFile = env.AUTH_SECRET_FILE?.trim();
+  if (secretFile) {
+    const value = readFile(secretFile).trim();
+    if (!value) throw new Error(`AUTH_SECRET_FILE (${secretFile}) is empty`);
+    if (value.length < 32) throw new Error("The secret in AUTH_SECRET_FILE must be at least 32 characters");
+    return Buffer.from(value, "utf8");
+  }
+  if (production) {
+    throw new Error(
+      "AUTH_SECRET is not configured. In production, set AUTH_SECRET (a random 32+ character string, e.g. `openssl rand -hex 32`) or AUTH_SECRET_FILE (path to a mounted Docker secret). Lidlr refuses to start without it.",
+    );
+  }
+  const dataDir = path.resolve(env.DATA_DIR || "data");
+  mkDir(dataDir, { recursive: true });
+  const file = path.join(dataDir, "auth-secret");
+  if (exists(file)) {
+    return Buffer.from(readFile(file), "utf8");
+  }
+  const generated = randomHex();
+  writeFile(file, generated);
+  return Buffer.from(generated, "utf8");
+}
 
 function secret(): Buffer {
   if (cachedSecret) return cachedSecret;
-  const fromEnv = process.env.AUTH_SECRET;
-  if (fromEnv) {
-    cachedSecret = Buffer.from(fromEnv, "utf8");
-    return cachedSecret;
-  }
-  const dataDir = path.resolve(process.env.DATA_DIR || "data");
-  fs.mkdirSync(dataDir, { recursive: true });
-  const file = path.join(dataDir, "auth-secret");
-  if (fs.existsSync(file)) {
-    cachedSecret = Buffer.from(fs.readFileSync(file, "utf8"), "utf8");
-    return cachedSecret;
-  }
-  const generated = randomBytes(32).toString("hex");
-  fs.writeFileSync(file, generated, { mode: 0o600 });
-  cachedSecret = Buffer.from(generated, "utf8");
+  cachedSecret = resolveAuthSecret(
+    process.env,
+    (p) => fs.readFileSync(p, "utf8"),
+    (p, data) => fs.writeFileSync(p, data, { mode: 0o600 }),
+    (p, opts) => fs.mkdirSync(p, opts),
+    (p) => fs.existsSync(p),
+    () => randomBytes(32).toString("hex"),
+  );
+  productionSecretChecked = true;
   return cachedSecret;
+}
+
+// Called at startup (instrumentation) so a production deployment without a
+// configured secret fails fast with a clear message instead of at first use.
+export function assertAuthSecretConfigured(): void {
+  if (productionSecretChecked) return;
+  secret();
 }
 
 export function hashCode(code: string): string {
@@ -45,7 +89,10 @@ export function generateCode(): string {
 export async function issueLoginCode(email: string): Promise<string> {
   const user = await prisma.user.upsert({ where: { email }, update: {}, create: { email } });
   await prisma.loginToken.deleteMany({ where: { userId: user.id, usedAt: null } });
-  await prisma.loginToken.deleteMany({ where: { expiresAt: { lt: new Date() } } });
+  // Retention policy (see /privacy): used and expired codes are purged after
+  // 24 h — no login material is kept longer than that.
+  const dayAgo = new Date(Date.now() - 24 * 3600 * 1000);
+  await prisma.loginToken.deleteMany({ where: { OR: [{ expiresAt: { lt: dayAgo } }, { usedAt: { lt: dayAgo } }] } });
   const code = generateCode();
   await prisma.loginToken.create({
     data: { userId: user.id, codeHash: hashCode(code), expiresAt: new Date(Date.now() + CODE_TTL_MS) },

@@ -11,6 +11,8 @@ export async function GET(
     headers: {
       "content-type": img.type,
       "cache-control": "public, max-age=31536000, immutable",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'; sandbox",
     },
   });
 }

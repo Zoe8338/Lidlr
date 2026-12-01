@@ -74,7 +74,7 @@ const TAB_GROUPS: { label: string; tabs: readonly (readonly [string, string, str
 const TABS = TAB_GROUPS.flatMap((g) => g.tabs);
 
 
-function Tabs({ active, role }: { active: string; role: AdminRole }) {
+function Tabs({ active, role }: { active: string; role: AdminRole | null }) {
   return (
     <nav className="admin-tabs" style={{ flexWrap: "wrap", rowGap: 6 }}>
       {TAB_GROUPS.map((grp) => {
@@ -1387,6 +1387,7 @@ async function Api() {
         <label className="meta">scope
           <select className="input" name="scope" style={{ width: "100%" }}>
             <option value="crawl">crawl — trigger POST /api/crawl</option>
+            <option value="leaflets">leaflets — trigger POST /api/leaflets only</option>
           </select>
         </label>
         <label className="meta">expires in days (blank = never)

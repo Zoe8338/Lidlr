@@ -5,8 +5,16 @@ import { runCrawl, evaluateTrackings } from "@/lib/lidl/crawler";
 import { deliverPendingNotifications } from "@/lib/notify";
 import { fetchLeaflets, evaluateLeafletOffers } from "@/lib/leaflets";
 import { fetchManuals } from "@/lib/manuals";
+import { BRANDS, COUNTRIES } from "@/lib/lidl/catalog";
+import { parseCrawlBody } from "@/lib/crawlValidation";
 
 const SECRET = process.env.CRAWL_SECRET;
+
+// Scope: this credential authorizes product crawling (+ its alerting and the
+// leaflet/manual sub-operations requested in the body). The leaflet-only
+// endpoint /api/leaflets additionally accepts keys scoped "leaflets", and
+// /api/crawl keys may be issued with scope "crawl" only — one credential
+// never automatically authorizes unrelated administrative operations.
 
 // Fail closed: machine-to-machine ingestion is disabled unless a strong
 // CRAWL_SECRET is configured. Never run jobs on unauthenticated requests.
@@ -30,52 +38,97 @@ async function apiKeyAuth(req: NextRequest): Promise<string | null> {
   return key ? `key:${key.id}` : null;
 }
 
+// Single expensive crawl at a time, process-wide: overlapping crawls would
+// hammer Lidl and thrash SQLite. (Global so dev hot-reload can't reset it.)
+const g = globalThis as typeof globalThis & { __lidlrCrawlBusy?: boolean };
+const CRAWL_TIMEOUT_MS = Number(process.env.CRAWL_TIMEOUT_MS || 30 * 60_000);
+
+function bad(error: string, status = 400) {
+  // Only the short validation reason is returned; internal errors never leak.
+  return NextResponse.json({ ok: false, error }, { status });
+}
+
 export async function POST(req: NextRequest) {
-  const keyId = await apiKeyAuth(req);
-  if (!authorized(req) && !keyId) {
+  const authName = (await apiKeyAuth(req)) ?? (authorized(req) ? "secret" : null);
+  if (!authName) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
-  if (keyId && !hit(keyId, 10, 60_000).ok) {
-    return NextResponse.json({ error: "rate limited" }, { status: 429 });
+  // Every authentication method is rate-limited — including CRAWL_SECRET,
+  // which used to bypass the limiter entirely.
+  const limit = hit(`api:crawl:${authName}`, 10, 60_000);
+  if (!limit.ok) {
+    return NextResponse.json({ error: "rate limited" }, { status: 429, headers: { "retry-after": String(limit.retryAfterSec) } });
   }
-  let body: {
-    countries?: string[];
-    brands?: string[];
-    maxItemsPerBrand?: number;
-    alerts?: boolean;
-    leaflets?: boolean;
-    manuals?: boolean;
-  } = {};
+
+  // Body size is capped before parsing: Content-Length when present, then the
+  // raw text length is re-checked inside the validator.
+  const declared = Number(req.headers.get("content-length") || 0);
+  if (declared > 64 * 1024) return bad("body too large");
+
+  let raw = "";
   try {
-    body = await req.json();
-  } catch {}
+    raw = await req.text();
+  } catch {
+    return bad("unreadable body");
+  }
+
+  const parsed = parseCrawlBody(raw, COUNTRIES.map((c) => c.code), BRANDS.map((b) => b.slug));
+  if (!parsed.ok) return bad(parsed.error);
+  const body = parsed.body;
+
+  if (g.__lidlrCrawlBusy) {
+    return NextResponse.json({ ok: false, error: "a crawl is already running — try again later" }, { status: 409 });
+  }
+  g.__lidlrCrawlBusy = true;
   try {
-    const summary = await runCrawl(body);
-    let notifications = 0;
-    if (body.alerts !== false) {
-      notifications = await evaluateTrackings();
-      await deliverPendingNotifications();
+    // Hard execution timeout: the cooperative shouldStop flag stops the crawl
+    // at the next country checkpoint even if it would otherwise run forever.
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+    }, CRAWL_TIMEOUT_MS);
+
+    try {
+      const summary = await runCrawl({
+        countries: body.all ? undefined : body.countries,
+        brands: body.brands,
+        maxItemsPerBrand: body.maxItemsPerBrand,
+        source: `api:${authName}`,
+        shouldStop: () => timedOut,
+      });
+      let notifications = 0;
+      if (body.alerts) {
+        notifications = await evaluateTrackings();
+        await deliverPendingNotifications();
+      }
+      let leafletSummary = null;
+      let leafletNotifications = 0;
+      if (body.leaflets) {
+        leafletSummary = await fetchLeaflets({ countries: body.all ? undefined : body.countries, shouldStop: () => timedOut });
+        leafletNotifications = await evaluateLeafletOffers();
+        await deliverPendingNotifications();
+      }
+      let manualSummary = null;
+      if (body.manuals) {
+        manualSummary = await fetchManuals({ countries: body.all ? undefined : body.countries });
+      }
+      return NextResponse.json({
+        ok: true,
+        summary,
+        notifications,
+        leaflets: leafletSummary,
+        leafletNotifications,
+        manuals: manualSummary,
+      });
+    } finally {
+      clearTimeout(timer);
     }
-    let leafletSummary = null;
-    let leafletNotifications = 0;
-    if (body.leaflets === true) {
-      leafletSummary = await fetchLeaflets({ countries: body.countries });
-      leafletNotifications = await evaluateLeafletOffers();
-      await deliverPendingNotifications();
-    }
-    let manualSummary = null;
-    if (body.manuals === true) {
-      manualSummary = await fetchManuals({ countries: body.countries });
-    }
-    return NextResponse.json({
-      ok: true,
-      summary,
-      notifications,
-      leaflets: leafletSummary,
-      leafletNotifications,
-      manuals: manualSummary,
-    });
-  } catch (e) {
-    return NextResponse.json({ ok: false, error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  } catch {
+    // Generic failure only — crawl internals (URLs, DNS, stack traces) are
+    // logged server-side, never returned to the client.
+    console.error("[api/crawl] crawl failed");
+    return NextResponse.json({ ok: false, error: "crawl failed" }, { status: 500 });
+  } finally {
+    g.__lidlrCrawlBusy = false;
   }
 }
