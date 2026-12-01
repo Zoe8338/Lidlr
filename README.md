@@ -455,13 +455,20 @@ over the whole filtered set.
 
 Canonical brands (with sub-brands), a hierarchical category tree and
 category-scoped technical attribute definitions live in new tables and are
-managed on the admin **Taxonomy** tab. After deploying a release with this
-feature, an admin should (once):
-
-1. press **Seed taxonomy** (idempotent),
-2. press **Link products → canonical brands** (matches `Product.brandSlug`),
-3. press **Backfill EUR prices** repeatedly until it reports 0 updated —
-   crawls write `currentPriceEur`/`oldPriceEur` from then on automatically.
+managed on the admin **Taxonomy** tab. The seed is applied automatically at
+every server start (idempotent, existing rows untouched) and the crawler
+creates missing Brand rows for known slugs on demand, so brand and category
+facets fill themselves: crawls link products to canonical brands, dictionary
+labels are alias-mapped and canonical categories assigned at ingest time, and
+approving a mapping in the admin applies it to all linked products
+immediately. For databases imported before this feature, the
+**Backfill brands & categories (all steps)** button on the Taxonomy tab runs
+the whole chain (seed → link brands → alias-map → assign categories →
+re-classify) in idempotent batches — repeat until the counters report 0.
+After deploying an older release manually: **Seed taxonomy**, **Link
+products → canonical brands**, then **Backfill EUR prices** repeatedly until
+it reports 0 updated (crawls write `currentPriceEur`/`oldPriceEur` from then
+on automatically).
 
 Products whose crawler brand label is unknown land in the review queues on the
 same tab and keep their original label until an admin classifies them.
@@ -499,10 +506,12 @@ category names carry per-language `CategoryTranslation` rows (seeded DE/FR/
 ES/IT/PT/NL, editable in the admin panel); the UI itself stays English.
 
 Product category assignment priority: admin-verified assignment → approved
-source-category mappings → title-based classification → unclassified. After
-deploying, run **Seed taxonomy** (adds the new tables' seed data), then
-**Auto-map from alias dictionary** and **Assign categories (next 500)** on the
-admin Taxonomy tab repeatedly until both report 0 remaining.
+source-category mappings → title-based classification → unclassified. The
+pipeline runs itself: ingest maps dictionary labels and assigns canonical
+categories at crawl time, the admin batch passes (**Auto-map from alias
+dictionary**, **Assign categories (next 500)**) and the one-click
+**Backfill brands & categories** button cover anything accumulated before
+that, and uncertain labels stay unmapped in the review queue.
 
 ## Automated tests
 

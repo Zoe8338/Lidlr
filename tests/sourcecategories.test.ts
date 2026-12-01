@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { PrismaClient } from "@prisma/client";
-import { seedTaxonomy, slugifyTaxon } from "../src/lib/taxonomy.ts";
+import { seedTaxonomy, slugifyTaxon, ensureBrandForSlug } from "../src/lib/taxonomy.ts";
 import {
   ingestSourceCategory,
   ingestSourcePath,
   autoMapUnmapped,
   applyCategoryMappings,
   categoryAliasMap,
+  assignProductsForSourceCategory,
 } from "../src/lib/sourcecategories.ts";
 import { parseBreadcrumb } from "../src/lib/lidl/details.ts";
 import { parseFilters, resolveFilterSlugs, runProductQuery, type ProductFilters } from "../src/lib/filters.ts";
@@ -146,16 +147,22 @@ describe("alias and manual mapping", () => {
   it("auto-maps curated dictionary hits across languages and leaves the rest unmapped", async () => {
     assert.equal(categoryAliasMap().get(slugifyTaxon("Ferramentas elétricas")), "power-tools");
     await ingestSourceCategory("S1", "PT", "Ferramentas elétricas");
-    const res = await autoMapUnmapped(1000);
-    assert.ok(res.mapped >= 3, `expected several alias mappings, got ${res.mapped}`);
+    const powerTools = await prisma.category.findUniqueOrThrow({ where: { slug: "power-tools" } });
+    // ingest time: dictionary labels are mapped and assigned automatically
+    const ptFerr = await prisma.sourceCategory.findFirstOrThrow({
+      where: { countryCode: "PT", name: "Ferramentas elétricas" },
+      include: { mappings: true },
+    });
+    assert.ok(ptFerr.mappings.some((m) => m.categoryId === powerTools.id && m.status === "approved" && m.method === "alias"));
     const deElektro = await prisma.sourceCategory.findFirstOrThrow({
       where: { countryCode: "DE", name: "Elektrowerkzeuge" },
       include: { mappings: true },
     });
-    const powerTools = await prisma.category.findUniqueOrThrow({ where: { slug: "power-tools" } });
     assert.ok(deElektro.mappings.some((m) => m.categoryId === powerTools.id && m.status === "approved" && m.method === "alias"));
     const mystery = await prisma.sourceCategory.findFirstOrThrow({ where: { name: "Werkzeug & Maschinen" }, include: { mappings: true } });
     assert.equal(mystery.mappings.length, 0);
+    const res = await autoMapUnmapped(1000);
+    assert.equal(res.mapped, 0, "nothing left for the batch pass — ingest already maps dictionary hits");
   });
 
   it("a manual mapping takes priority and disables automatic rows", async () => {
@@ -271,5 +278,124 @@ describe("catalogue filtering with canonical categories", () => {
     });
     assert.ok(pt, "pt translation for power-tools should be seeded");
     assert.equal(pt!.name, "Ferramentas elétricas");
+  });
+});
+
+describe("automatic crawl-time population", () => {
+  const clean = async () => {
+    const erps = ["SC1", "SC2", "SC3", "SC4", "SC5"];
+    await prisma.productSourceCategory.deleteMany({ where: { erpNumber: { in: erps } } });
+    await prisma.productCategory.deleteMany({ where: { erpNumber: { in: erps } } });
+    await prisma.product.deleteMany({ where: { erpNumber: { in: erps } } });
+    await prisma.categoryMapping.deleteMany({ where: { sourceCategory: { name: { contains: "Mystery" } } } });
+    await prisma.categoryMapping.deleteMany({ where: { sourceCategory: { name: { in: ["Elektrowerkzeuge", "Zubehoer Test Label"] } } } });
+    await prisma.sourceCategory.deleteMany({ where: { name: { in: ["Elektrowerkzeuge", "Zubehoer Test Label", "Total Mystery Aisle XY"] } } });
+  };
+
+  before(clean);
+  after(clean);
+
+  const mk = (erp: string, title: string) => prisma.product.create({ data: { erpNumber: erp, title } });
+
+  it("ingesting a dictionary label creates the alias mapping and assigns the canonical category immediately", async () => {
+    await mk("SC1", "PARKSIDE Impact Driver 20V");
+    await ingestSourceCategory("SC1", "DE", "Elektrowerkzeuge");
+
+    const sc = await prisma.sourceCategory.findUnique({
+      where: { countryCode_name: { countryCode: "DE", name: "Elektrowerkzeuge" } },
+    });
+    assert.ok(sc);
+    const mapping = await prisma.categoryMapping.findFirst({ where: { sourceCategoryId: sc!.id } });
+    assert.ok(mapping, "alias mapping should be created at ingest time");
+    assert.equal(mapping!.method, "alias");
+    assert.equal(mapping!.status, "approved");
+
+    const assigned = await prisma.productCategory.findMany({
+      where: { erpNumber: "SC1", categoryId: mapping!.categoryId },
+    });
+    assert.equal(assigned.length, 1);
+    assert.equal(assigned[0].source, "auto");
+    assert.equal(assigned[0].assignedBy, "mapping");
+  });
+
+  it("re-ingesting the same label is idempotent (no duplicate assignments)", async () => {
+    await ingestSourceCategory("SC1", "DE", "Elektrowerkzeuge");
+    const rows = await prisma.productCategory.findMany({ where: { erpNumber: "SC1" } });
+    assert.equal(rows.length, 1);
+    const mappings = await prisma.categoryMapping.findMany({
+      where: { sourceCategory: { name: "Elektrowerkzeuge" } },
+    });
+    assert.equal(mappings.length, 1);
+  });
+
+  it("crawl-time assignment never overwrites a verified manual assignment", async () => {
+    await mk("SC2", "PARKSIDE Circular Saw 1200W");
+    const garden = await prisma.category.findUnique({ where: { slug: "garden-outdoor" } });
+    assert.ok(garden);
+    await prisma.productCategory.create({
+      data: { erpNumber: "SC2", categoryId: garden!.id, source: "verified", assignedBy: "admin" },
+    });
+    await ingestSourceCategory("SC2", "DE", "Elektrowerkzeuge");
+    const rows = await prisma.productCategory.findMany({ where: { erpNumber: "SC2" } });
+    assert.equal(rows.length, 1, "verified row must survive crawl-time assignment");
+    assert.equal(rows[0].categoryId, garden!.id);
+    assert.equal(rows[0].source, "verified");
+  });
+
+  it("approving a mapping applies the canonical category to all linked products", async () => {
+    await mk("SC3", "PARKSIDE Angle Grinder 750W");
+    await mk("SC4", "PARKSIDE Random Orbital Sander");
+    const sc = await prisma.sourceCategory.create({
+      data: { countryCode: "DE", name: "Zubehoer Test Label", slug: "zubehoer-test-label", language: "de" },
+    });
+    await prisma.productSourceCategory.create({ data: { erpNumber: "SC3", sourceCategoryId: sc.id } });
+    await prisma.productSourceCategory.create({ data: { erpNumber: "SC4", sourceCategoryId: sc.id } });
+    const tools = await prisma.category.findUnique({ where: { slug: "tools-machinery" } });
+    assert.ok(tools);
+
+    // unrecognised label -> nothing assigned by ingest
+    const before = await assignProductsForSourceCategory(sc.id);
+    assert.equal(before, 0, "no approved mapping yet");
+
+    await prisma.categoryMapping.create({
+      data: { sourceCategoryId: sc.id, categoryId: tools!.id, method: "manual", status: "approved", confidence: 1 },
+    });
+    const applied = await assignProductsForSourceCategory(sc.id);
+    assert.equal(applied, 2);
+    for (const erp of ["SC3", "SC4"]) {
+      const row: { source: string; assignedBy: string | null } | null =
+        await prisma.productCategory.findFirst({
+          where: { erpNumber: erp, categoryId: tools!.id },
+          select: { source: true, assignedBy: true },
+        });
+      assert.ok(row, `${erp} should gain tools-machinery`);
+      assert.equal(row.source, "auto");
+      assert.equal(row.assignedBy, "mapping");
+    }
+  });
+
+  it("labels outside the dictionary stay unmapped and products stay unclassified", async () => {
+    await mk("SC5", "PARKSIDE Mystery Gadget");
+    await ingestSourceCategory("SC5", "DE", "Total Mystery Aisle XY");
+    const sc = await prisma.sourceCategory.findUnique({
+      where: { countryCode_name: { countryCode: "DE", name: "Total Mystery Aisle XY" } },
+    });
+    assert.ok(sc, "the original label is still stored");
+    const mappings = await prisma.categoryMapping.findMany({ where: { sourceCategoryId: sc!.id } });
+    assert.equal(mappings.length, 0, "uncertain labels must not be auto-mapped");
+    const cats = await prisma.productCategory.findMany({ where: { erpNumber: "SC5" } });
+    assert.equal(cats.length, 0, "uncertain products stay unclassified for review");
+  });
+
+  it("ensureBrandForSlug recreates known brands (with parent) and rejects unknown slugs", async () => {
+    const parentBefore = await prisma.brand.findUnique({ where: { slug: "silvercrest" }, select: { id: true } });
+    assert.ok(parentBefore);
+    await prisma.brand.delete({ where: { slug: "silvercrest-kitchen-tools" } });
+    const id = await ensureBrandForSlug("silvercrest-kitchen-tools");
+    assert.ok(id);
+    const row = await prisma.brand.findUnique({ where: { slug: "silvercrest-kitchen-tools" } });
+    assert.equal(row!.parentId, parentBefore!.id);
+    assert.equal(await ensureBrandForSlug("silvercrest-kitchen-tools"), id, "idempotent");
+    assert.equal(await ensureBrandForSlug("definitely-not-a-lidl-brand"), null, "free text can never invent a brand");
   });
 });

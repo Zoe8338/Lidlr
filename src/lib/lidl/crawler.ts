@@ -4,6 +4,7 @@ import { enabledCountries } from "../countries.ts";
 import { brandItems, type LidlItem } from "./client.ts";
 import { getFxRates, type FxRates } from "../fx.ts";
 import { classifyProduct } from "../classify.ts";
+import { ensureBrandForSlug } from "../taxonomy.ts";
 import { ingestSourceCategory } from "../sourcecategories.ts";
 
 const prisma = new PrismaClient();
@@ -78,17 +79,19 @@ async function ensureCountries() {
 }
 
 // canonical Brand id per crawler brandSlug (undefined = unrecognised label,
-// left for the admin review queue). Only hits are cached: the taxonomy may be
-// seeded (or a brand added) while the process is running, and a cached miss
+// left for the admin review queue). Known brand slugs get their Brand row
+// created on demand (ensureBrandForSlug), so a fresh database self-heals and
+// every crawl links brands without any admin step. Only hits are cached: the
+// taxonomy may be seeded while the process is running, and a cached miss
 // would keep new crawls unlinked until restart.
 const brandIdCache = new Map<string, number>();
 async function brandIdFor(slug: string | undefined): Promise<number | null> {
   if (!slug) return null;
   const cached = brandIdCache.get(slug);
   if (cached != null) return cached;
-  const b = await prisma.brand.findUnique({ where: { slug }, select: { id: true } });
-  if (b) brandIdCache.set(slug, b.id);
-  return b?.id ?? null;
+  const id = await ensureBrandForSlug(slug);
+  if (id != null) brandIdCache.set(slug, id);
+  return id;
 }
 
 async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: boolean; priceChanged: boolean }> {

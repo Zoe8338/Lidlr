@@ -15,6 +15,7 @@ import {
   adminSaveAttribute,
   adminSaveAttributeValue,
   adminReclassify,
+  adminBackfillTaxonomy,
   adminAutoMapCategories,
   adminApplyCategoryMappings,
   adminMapSourceCategory,
@@ -88,6 +89,9 @@ export async function CatalogPanel() {
       <p className="meta">Canonical taxonomy + catalogue diagnostics. Original crawler labels (brandName/brandSlug/category) are preserved; canonical records only add structure.</p>
 
       <div className="toolbar">
+        <form action={adminBackfillTaxonomy}>
+          <button className="button" type="submit">Backfill brands &amp; categories (all steps)</button>
+        </form>
         <form action={adminSeedTaxonomy}>
           <button className="button" type="submit">Seed taxonomy</button>
         </form>

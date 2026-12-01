@@ -369,6 +369,24 @@ export async function seedTaxonomy(): Promise<{ brands: number; categories: numb
   return { brands, categories, translations };
 }
 
+// Ensure a canonical Brand row exists for a known brand slug, creating it
+// (and its parent chain) from BRAND_SEED when missing. Unknown slugs return
+// null and stay in the admin review queue — free text can never invent a
+// brand. Idempotent.
+export async function ensureBrandForSlug(slug: string): Promise<number | null> {
+  const existing = await prisma.brand.findUnique({ where: { slug }, select: { id: true } });
+  if (existing) return existing.id;
+  const seed = BRAND_SEED.find((b) => b.slug === slug);
+  if (!seed) return null;
+  const parentId = seed.parent ? await ensureBrandForSlug(seed.parent) : null;
+  const row = await prisma.brand.upsert({
+    where: { slug },
+    update: {},
+    create: { name: seed.name, slug, description: seed.description, parentId },
+  });
+  return row.id;
+}
+
 // All descendant brand ids of the given ids (including the ids themselves).
 export async function brandScope(ids: number[]): Promise<number[]> {
   const all = await prisma.brand.findMany({ select: { id: true, parentId: true } });

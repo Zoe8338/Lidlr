@@ -10,6 +10,7 @@ import {
   ingestSourceCategory,
   autoMapUnmapped,
   applyCategoryMappings,
+  assignProductsForSourceCategory,
 } from "@/lib/sourcecategories";
 import { backfillListingEur } from "@/lib/eur";
 import { setFlash } from "./flash";
@@ -296,6 +297,53 @@ export async function adminReclassify() {
   }
 }
 
+// One-click backfill for existing products: seed the taxonomy, link brands,
+// alias-map unmapped source categories, assign canonical categories from
+// approved mappings (with title fallback) and classify titles/attributes.
+// Every step is idempotent and verified/manual values are preserved, so the
+// action is safe to repeat until the remaining counters reach 0.
+export async function adminBackfillTaxonomy() {
+  try {
+    const admin = await guard();
+    const seeded = await seedTaxonomy();
+    const brands = await linkProductBrands();
+    const mapped = await autoMapUnmapped(500);
+    let assigned = 0;
+    let fallback = 0;
+    let remaining = 0;
+    for (let i = 0; i < 20; i++) {
+      const res = await applyCategoryMappings(500);
+      assigned += res.assigned;
+      fallback += res.fallback;
+      remaining = res.remaining;
+      if (res.remaining === 0 || (res.assigned === 0 && res.fallback === 0)) break;
+    }
+    let classified = 0;
+    let review = 0;
+    for (let i = 0; i < 10; i++) {
+      const res = await reclassifyBatch(500);
+      classified += res.processed;
+      review += res.needsReview;
+      if (res.processed === 0) break;
+    }
+    setFlash(
+      `Backfill done: taxonomy ensured (${seeded.brands} brands, ${seeded.categories} categories), ${brands.linked} products linked to brands` +
+        (brands.unrecognised.length ? ` (${brands.unrecognised.length} unrecognised brand labels for review)` : "") +
+        `, ${mapped.mapped} source categories alias-mapped (${mapped.remaining} unmapped), ${assigned} products categorised from mappings + ${fallback} from titles (${remaining} still unclassified), ${classified} products classified (${review} need review). Repeat to continue if counters are non-zero.`,
+      remaining === 0,
+    );
+    audit(
+      admin.email,
+      "taxonomy.backfill",
+      `linked=${brands.linked} mapped=${mapped.mapped} assigned=${assigned} title=${fallback} classified=${classified}`,
+    );
+    revalidatePath("/admin");
+    revalidatePath("/products");
+  } catch (e) {
+    fail(e);
+  }
+}
+
 export async function adminSaveAttribute(formData: FormData) {
   try {
     const admin = await guard();
@@ -386,7 +434,10 @@ export async function adminMapSourceCategory(formData: FormData) {
         reviewedAt: new Date(),
       },
     });
-    setFlash(`"${sc.name}" (${sc.country.code}) mapped to ${category.name}. Re-run "Assign categories" to apply.`);
+    // apply to every product already linked to this source category, so the
+    // mapping is live immediately instead of waiting for the batch pass
+    const applied = await assignProductsForSourceCategory(sourceCategoryId);
+    setFlash(`"${sc.name}" (${sc.country.code}) mapped to ${category.name}${applied ? `, applied to ${applied} products` : ""}.`);
     audit(admin.email, "taxonomy.sourcecategory.map", `${sc.country.code}:${sc.slug} -> ${category.slug}`);
     revalidatePath("/admin");
     revalidatePath("/products");
@@ -406,7 +457,12 @@ export async function adminSetMappingStatus(formData: FormData) {
       data: { status, reviewedBy: admin.email, reviewedAt: new Date() },
       include: { sourceCategory: { include: { country: true } }, category: true },
     });
-    setFlash(`Mapping "${m.sourceCategory.name}" -> ${m.category.name} set to ${status}.`);
+    let appliedNote = "";
+    if (status === "approved") {
+      const applied = await assignProductsForSourceCategory(m.sourceCategoryId);
+      if (applied) appliedNote = ` Applied to ${applied} products.`;
+    }
+    setFlash(`Mapping "${m.sourceCategory.name}" -> ${m.category.name} set to ${status}.${appliedNote}`);
     audit(admin.email, "taxonomy.sourcecategory.status", `${m.id}=${status}`);
     revalidatePath("/admin");
     revalidatePath("/products");

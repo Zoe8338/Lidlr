@@ -170,12 +170,109 @@ export const CATEGORY_ALIAS_SEED: [string, string][] = [
   ["verlichting", "lighting-electrical"],
 ];
 
+let aliasMapCache: Map<string, string> | null = null;
 export function categoryAliasMap(): Map<string, string> {
-  return new Map(CATEGORY_ALIAS_SEED.map(([name, slug]) => [slugifyTaxon(name), slug]));
+  if (!aliasMapCache) aliasMapCache = new Map(CATEGORY_ALIAS_SEED.map(([name, slug]) => [slugifyTaxon(name), slug]));
+  return aliasMapCache;
 }
 
 function languageOf(locale: string): string {
   return locale.split("_")[0].toLowerCase();
+}
+
+// canonical Category ids for alias dictionary targets (positive results only:
+// the canonical taxonomy can be extended while the process is running)
+const aliasCategoryCache = new Map<string, number>();
+function aliasCategoryId(slug: string): number | null {
+  const cached = aliasCategoryCache.get(slug);
+  if (cached != null) return cached;
+  return null;
+}
+
+async function aliasCategoryIdAsync(slug: string): Promise<number | null> {
+  const cached = aliasCategoryId(slug);
+  if (cached != null) return cached;
+  const cat = await prisma.category.findUnique({ where: { slug }, select: { id: true } });
+  if (cat) aliasCategoryCache.set(slug, cat.id);
+  return cat?.id ?? null;
+}
+
+// Assign canonical categories to one product from approved mappings of the
+// given source categories. Verified (admin) assignments always win; the
+// product's existing categories are never duplicated. Returns the number of
+// categories added.
+export async function assignProductFromSourceCategories(
+  erp: string,
+  sourceCategoryIds: number[],
+): Promise<number> {
+  if (!sourceCategoryIds.length) return 0;
+  const approved = await prisma.categoryMapping.findMany({
+    where: { sourceCategoryId: { in: sourceCategoryIds }, status: "approved" },
+    select: { categoryId: true },
+  });
+  if (!approved.length) return 0;
+  const existing = await prisma.productCategory.findMany({
+    where: { erpNumber: erp },
+    select: { categoryId: true, source: true },
+  });
+  if (existing.some((e) => e.source === "verified")) return 0;
+  const targets = [...new Set(approved.map((m) => m.categoryId))].filter(
+    (id) => !existing.some((e) => e.categoryId === id),
+  );
+  for (const categoryId of targets) {
+    await prisma.productCategory.upsert({
+      where: { erpNumber_categoryId: { erpNumber: erp, categoryId } },
+      update: { source: "auto" },
+      create: { erpNumber: erp, categoryId, source: "auto", assignedBy: "mapping" },
+    });
+  }
+  return targets.length;
+}
+
+// Assign a canonical category to every product linked to a source category
+// (used right after a mapping is approved, so the change is live without a
+// batch pass). Bounded; safe to repeat. Returns the number of products that
+// gained a category.
+export async function assignProductsForSourceCategory(
+  sourceCategoryId: number,
+  limit = 2000,
+): Promise<number> {
+  const mappings = await prisma.categoryMapping.findMany({
+    where: { sourceCategoryId, status: "approved" },
+    select: { categoryId: true },
+  });
+  if (!mappings.length) return 0;
+  const links = await prisma.productSourceCategory.findMany({
+    where: { sourceCategoryId },
+    select: { erpNumber: true },
+    take: limit,
+  });
+  let assigned = 0;
+  for (const { erpNumber } of links) {
+    assigned += await assignProductFromSourceCategories(erpNumber, [sourceCategoryId]);
+  }
+  return assigned;
+}
+
+// At ingest time: if the source category has no mapping yet but matches the
+// curated alias dictionary exactly, create the approved mapping immediately —
+// new Lidl labels then flow into canonical categories with no admin step.
+// Anything the dictionary doesn't recognise stays unmapped for review.
+async function ensureAliasMapping(sc: SourceCategory): Promise<void> {
+  const hasMapping = await prisma.categoryMapping.findFirst({
+    where: { sourceCategoryId: sc.id, status: { in: ["approved", "pending"] } },
+    select: { id: true },
+  });
+  if (hasMapping) return;
+  const canonicalSlug = categoryAliasMap().get(sc.slug);
+  if (!canonicalSlug) return;
+  const categoryId = await aliasCategoryIdAsync(canonicalSlug);
+  if (!categoryId) return;
+  await prisma.categoryMapping.upsert({
+    where: { sourceCategoryId_categoryId: { sourceCategoryId: sc.id, categoryId } },
+    update: {},
+    create: { sourceCategoryId: sc.id, categoryId, method: "alias", status: "approved", confidence: 0.9 },
+  });
 }
 
 const languageCache = new Map<string, string | null>();
@@ -210,6 +307,14 @@ export async function ingestSourceCategory(
     update: { assignedAt: new Date() },
     create: { erpNumber: erp, sourceCategoryId: sc.id },
   });
+  // automatic enrichment: alias-map the label and assign the canonical
+  // category right away; failures must never block the import
+  try {
+    await ensureAliasMapping(sc);
+    await assignProductFromSourceCategories(erp, [sc.id]);
+  } catch {
+    // assignment is best-effort; the batch pass and review queue catch up
+  }
 }
 
 // Ingest a breadcrumb path (deepest last, home/root entries removed) from a
@@ -249,6 +354,12 @@ export async function ingestSourcePath(
       update: { assignedAt: new Date() },
       create: { erpNumber: erp, sourceCategoryId: sc.id },
     });
+    try {
+      await ensureAliasMapping(sc);
+      await assignProductFromSourceCategories(erp, [sc.id]);
+    } catch {
+      // best-effort; the batch pass and review queue catch up
+    }
     parent = { id: sc.id };
   }
 }
