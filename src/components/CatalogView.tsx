@@ -82,9 +82,17 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
   const selectedCats = new Set(filters.categorySlugs);
   const selectedCountries = new Set(filters.countries);
 
+  // tree order: each parent first, its sub-brands indented directly beneath
+  // it, families sorted by rolled-up product count
+  const treeSort = <T extends { id: number; parentId: number | null; count: number }>(counts: Map<number, number>) =>
+    (a: T, b: T) =>
+      (a.parentId ?? a.id) - (b.parentId ?? b.id) ||
+      (a.parentId ? 1 : 0) - (b.parentId ? 1 : 0) ||
+      (b.parentId ? b.count : counts.get(b.id) ?? b.count) - (a.parentId ? a.count : counts.get(a.id) ?? a.count);
+
   const brandOptions: GroupOption[] = facets.brands
     .slice()
-    .sort((a, b) => (b.parentId ? 1 : 0) - (a.parentId ? 1 : 0) || brandCounts.get(b.id)! - brandCounts.get(a.id)!)
+    .sort(treeSort(brandCounts))
     .map((b) => ({
       value: b.slug,
       label: b.parentId ? `↳ ${b.name}` : b.name,
@@ -95,7 +103,7 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
 
   const catOptions: GroupOption[] = facets.categories
     .slice()
-    .sort((a, b) => (b.parentId ? 1 : 0) - (a.parentId ? 1 : 0) || catCounts.get(b.id)! - catCounts.get(a.id)!)
+    .sort(treeSort(catCounts))
     .map((c) => ({
       value: c.slug,
       label: c.parentId ? `↳ ${c.name}` : c.name,
@@ -354,6 +362,16 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
         </Suspense>
       </div>
 
+      {/* mobile: the exact same filter panel behind the filter button, at the
+          top of the page where it is actually reachable */}
+      <div className="mobile-filter-bar">
+        <Suspense fallback={null}>
+          <FilterButton active={chips.length} resetParams={["page"]}>
+            {panel}
+          </FilterButton>
+        </Suspense>
+      </div>
+
       {chips.length ? (
         <div className="chip-row">
           {chips.map((c) => (
@@ -459,15 +477,6 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
             ) : null}
           </div>
         </div>
-      </div>
-
-      {/* mobile filter drawer reuses the exact same panel */}
-      <div className="mobile-filter-bar">
-        <Suspense fallback={null}>
-          <FilterButton active={chips.length} resetParams={["page"]}>
-            {panel}
-          </FilterButton>
-        </Suspense>
       </div>
     </div>
   );

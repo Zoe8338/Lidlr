@@ -740,6 +740,9 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
 }
 .week-toggle { display: flex; gap: 6px; flex-wrap: wrap; }
 .filter-modal { max-width: 560px; max-height: 88vh; overflow: auto; }
+/* the modal has its own Apply/Reset actions — hide the sidebar's duplicate */
+.filter-modal .facet-actions { display: none; }
+.mobile-filter-bar .pp-btn { display: inline-flex; align-items: center; gap: 6px; }
 .cat-select { max-height: 160px; overflow: auto; }
 .field select[multiple] {
   width: 100%;
