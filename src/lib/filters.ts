@@ -174,7 +174,7 @@ export async function resolveFilterSlugs(f: ProductFilters): Promise<ProductFilt
     if (rows.length) brandIds.push(...(await brandScope(rows.map((r) => r.id))));
   }
   if (f.categorySlugs.length) {
-    const rows = await prisma.category.findMany({ where: { slug: { in: f.categorySlugs } }, select: { id: true } });
+    const rows = await prisma.category.findMany({ where: { slug: { in: f.categorySlugs }, isActive: true }, select: { id: true } });
     if (rows.length) categoryIds.push(...(await categoryScope(rows.map((r) => r.id))));
   }
   return { ...f, brandIdsResolved: brandIds, categoryIdsResolved: categoryIds };
@@ -518,7 +518,7 @@ export async function getFacets(f: ProductFilters): Promise<Facets> {
     prisma.product.groupBy({ by: ["brandSlug"], where: { ...baseBrand, brandId: null, brandSlug: { not: null } }, _count: { _all: true } }),
     prisma.brand.findMany({ select: { id: true, slug: true, name: true, parentId: true } }),
     prisma.productCategory.groupBy({ by: ["categoryId"], where: { product: baseCategory }, _count: { _all: true } }),
-    prisma.category.findMany({ select: { id: true, slug: true, name: true, parentId: true } }),
+    prisma.category.findMany({ where: { isActive: true }, select: { id: true, slug: true, name: true, parentId: true } }),
     prisma.listing.groupBy({
       by: ["countryCode"],
       where: { product: baseListing, ...(f.availability !== "listed" ? availabilityCondition(f.availability) : {}) },
@@ -566,14 +566,16 @@ export async function getFacets(f: ProductFilters): Promise<Facets> {
 // selection (category-specific ones plus global ones). Drives the dynamic
 // technical filter group in the UI.
 export async function getFilterableAttributes(categoryIds: number[]) {
-  return prisma.attributeDefinition.findMany({
+  const defs = await prisma.attributeDefinition.findMany({
     where: {
       filterable: true,
       ...(categoryIds.length ? { OR: [{ categoryId: null }, { categoryId: { in: categoryIds } }] } : { categoryId: null }),
     },
     orderBy: [{ displayOrder: "asc" }, { name: "asc" }],
-    select: { id: true, name: true, slug: true, dataType: true, unit: true, categoryId: true },
+    select: { id: true, name: true, slug: true, dataType: true, unit: true, categoryId: true, _count: { select: { values: true } } },
   });
+  // filters with no stored data would only be dead UI — hide them
+  return defs.filter((d) => d._count.values > 0).map(({ _count, ...d }) => d);
 }
 
 // Distinct stored values (with product counts) for text-typed filterable

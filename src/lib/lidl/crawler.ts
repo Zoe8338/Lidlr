@@ -4,6 +4,7 @@ import { enabledCountries } from "../countries.ts";
 import { brandItems, type LidlItem } from "./client.ts";
 import { getFxRates, type FxRates } from "../fx.ts";
 import { classifyProduct } from "../classify.ts";
+import { ingestSourceCategory } from "../sourcecategories.ts";
 
 const prisma = new PrismaClient();
 
@@ -137,6 +138,16 @@ async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: b
     await classifyProduct(item.erpNumber, item.title, item.brandName);
   } catch (e) {
     console.error(`classification failed for ${item.erpNumber}:`, e instanceof Error ? e.message : e);
+  }
+
+  // original source category from the search API (flat localised label;
+  // idempotent upserts). Failures must never prevent the import.
+  if (item.category) {
+    try {
+      await ingestSourceCategory(item.erpNumber, cc.code, item.category);
+    } catch (e) {
+      console.error(`source-category ingest failed for ${item.erpNumber}:`, e instanceof Error ? e.message : e);
+    }
   }
 
   const price = item.price ?? null;

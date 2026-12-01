@@ -6,6 +6,11 @@ import { guardAdmin } from "@/lib/admin";
 import { recordAudit } from "@/lib/audit";
 import { seedTaxonomy, slugifyTaxon, linkProductBrands, isAttributeDataType } from "@/lib/taxonomy";
 import { reclassifyBatch } from "@/lib/classify";
+import {
+  ingestSourceCategory,
+  autoMapUnmapped,
+  applyCategoryMappings,
+} from "@/lib/sourcecategories";
 import { backfillListingEur } from "@/lib/eur";
 import { setFlash } from "./flash";
 
@@ -29,8 +34,8 @@ export async function adminSeedTaxonomy() {
   try {
     const admin = await guard();
     const res = await seedTaxonomy();
-    setFlash(`Taxonomy ensured: ${res.brands} brands, ${res.categories} categories (existing rows untouched).`);
-    audit(admin.email, "taxonomy.seed", `${res.brands} brands, ${res.categories} categories`);
+    setFlash(`Taxonomy ensured: ${res.brands} brands, ${res.categories} categories, ${res.translations} translations (existing rows untouched).`);
+    audit(admin.email, "taxonomy.seed", `${res.brands} brands, ${res.categories} categories, ${res.translations} translations`);
     revalidatePath("/admin");
     revalidatePath("/products");
   } catch (e) {
@@ -159,8 +164,25 @@ export async function adminSaveCategory(formData: FormData) {
       if (id && parentId === id) throw new Error("A category cannot be its own parent");
     }
     const displayOrder = Number(formData.get("displayOrder") || 0) || 0;
+    const activeRaw = formData.get("isActive");
+    const isActive = activeRaw != null ? activeRaw === "on" || activeRaw === "true" : undefined;
     if (id) {
-      await prisma.category.update({ where: { id }, data: { name, parentId, displayOrder } });
+      // prevent circular parents: walk up the ancestor chain
+      if (parentId != null) {
+        const all = await prisma.category.findMany({ select: { id: true, parentId: true } });
+        const parentOf = new Map(all.map((c) => [c.id, c.parentId]));
+        const seen = new Set([id]);
+        let cur: number | null = parentId;
+        while (cur != null) {
+          if (seen.has(cur)) throw new Error("Moving the category here would create a circular parent chain");
+          seen.add(cur);
+          cur = parentOf.get(cur) ?? null;
+        }
+      }
+      await prisma.category.update({
+        where: { id },
+        data: { name, parentId, displayOrder, ...(isActive === undefined ? {} : { isActive }) },
+      });
       setFlash(`Category #${id} updated.`);
       audit(admin.email, "taxonomy.category.update", `id=${id} name=${name}`);
     } else {
@@ -189,10 +211,10 @@ export async function adminAssignCategory(formData: FormData) {
     if (!category) throw new Error("Unknown category");
     await prisma.productCategory.upsert({
       where: { erpNumber_categoryId: { erpNumber: erp, categoryId } },
-      update: {},
-      create: { erpNumber: erp, categoryId, assignedBy: `admin:${admin.email}` },
+      update: { source: "verified" },
+      create: { erpNumber: erp, categoryId, assignedBy: `admin:${admin.email}`, source: "verified" },
     });
-    setFlash(`${erp} assigned to ${category.name}.`);
+    setFlash(`${erp} assigned to ${category.name} (verified — survives automatic re-classification).`);
     audit(admin.email, "taxonomy.category.assign", `${erp} -> ${category.slug}`);
     revalidatePath("/admin");
     revalidatePath("/products");
@@ -302,6 +324,134 @@ export async function adminSaveAttribute(formData: FormData) {
     }
     revalidatePath("/admin");
     revalidatePath("/products");
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function adminAutoMapCategories() {
+  try {
+    const admin = await guard();
+    const res = await autoMapUnmapped(500);
+    setFlash(
+      `Alias mapping pass: ${res.mapped} source categories mapped from the curated dictionary, ${res.remaining} still unmapped. Run again until 0.`,
+    );
+    audit(admin.email, "taxonomy.sourcecategory.automap", `mapped=${res.mapped} remaining=${res.remaining}`);
+    revalidatePath("/admin");
+    revalidatePath("/products");
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function adminApplyCategoryMappings() {
+  try {
+    const admin = await guard();
+    const res = await applyCategoryMappings(500);
+    setFlash(
+      `Category assignment pass: ${res.assigned} products classified from approved mappings, ${res.fallback} from title classification, ${res.remaining} still unclassified. Run again until 0.`,
+    );
+    audit(admin.email, "taxonomy.sourcecategory.apply", `mapping=${res.assigned} title=${res.fallback} remaining=${res.remaining}`);
+    revalidatePath("/admin");
+    revalidatePath("/products");
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function adminMapSourceCategory(formData: FormData) {
+  try {
+    const admin = await guard();
+    const sourceCategoryId = Number(formData.get("sourceCategoryId") || 0);
+    const categoryId = Number(formData.get("categoryId") || 0);
+    const sc = await prisma.sourceCategory.findUnique({ where: { id: sourceCategoryId }, include: { country: true } });
+    if (!sc) throw new Error("Unknown source category");
+    const category = await prisma.category.findUnique({ where: { id: categoryId } });
+    if (!category) throw new Error("Unknown canonical category");
+    // approved manual mapping wins: disable automatic rows for this source
+    await prisma.categoryMapping.updateMany({
+      where: { sourceCategoryId, method: { not: "manual" } },
+      data: { status: "disabled" },
+    });
+    await prisma.categoryMapping.upsert({
+      where: { sourceCategoryId_categoryId: { sourceCategoryId, categoryId } },
+      update: { method: "manual", status: "approved", confidence: 1, reviewedBy: admin.email, reviewedAt: new Date() },
+      create: {
+        sourceCategoryId,
+        categoryId,
+        method: "manual",
+        status: "approved",
+        confidence: 1,
+        reviewedBy: admin.email,
+        reviewedAt: new Date(),
+      },
+    });
+    setFlash(`"${sc.name}" (${sc.country.code}) mapped to ${category.name}. Re-run "Assign categories" to apply.`);
+    audit(admin.email, "taxonomy.sourcecategory.map", `${sc.country.code}:${sc.slug} -> ${category.slug}`);
+    revalidatePath("/admin");
+    revalidatePath("/products");
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function adminSetMappingStatus(formData: FormData) {
+  try {
+    const admin = await guard();
+    const mappingId = Number(formData.get("mappingId") || 0);
+    const status = str(formData.get("status"), 20);
+    if (!["approved", "pending", "rejected", "disabled"].includes(status)) throw new Error("Invalid mapping status");
+    const m = await prisma.categoryMapping.update({
+      where: { id: mappingId },
+      data: { status, reviewedBy: admin.email, reviewedAt: new Date() },
+      include: { sourceCategory: { include: { country: true } }, category: true },
+    });
+    setFlash(`Mapping "${m.sourceCategory.name}" -> ${m.category.name} set to ${status}.`);
+    audit(admin.email, "taxonomy.sourcecategory.status", `${m.id}=${status}`);
+    revalidatePath("/admin");
+    revalidatePath("/products");
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function adminSaveCategoryTranslation(formData: FormData) {
+  try {
+    const admin = await guard();
+    const categoryId = Number(formData.get("categoryId") || 0);
+    const language = str(formData.get("language"), 5).toLowerCase();
+    const name = str(formData.get("name"), 120);
+    if (!/^[a-z]{2}$/.test(language)) throw new Error("Language must be a 2-letter code (de, fr, pt, ...)");
+    if (!name) throw new Error("Translation name is required");
+    const category = await prisma.category.findUnique({ where: { id: categoryId } });
+    if (!category) throw new Error("Unknown category");
+    await prisma.categoryTranslation.upsert({
+      where: { categoryId_language: { categoryId, language } },
+      update: { name },
+      create: { categoryId, language, name },
+    });
+    setFlash(`${language.toUpperCase()} translation for ${category.name} saved: "${name}".`);
+    audit(admin.email, "taxonomy.translation.save", `${category.slug}:${language}`);
+    revalidatePath("/admin");
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function adminIngestCategoryLabel(formData: FormData) {
+  try {
+    const admin = await guard();
+    const erp = str(formData.get("erp"), 40);
+    const countryCode = str(formData.get("country"), 2).toUpperCase();
+    const name = str(formData.get("name"), 200);
+    if (!erp) throw new Error("ERP number is required");
+    if (!/^[A-Z]{2}$/.test(countryCode)) throw new Error("Invalid country code");
+    const country = await prisma.country.findUnique({ where: { code: countryCode } });
+    if (!country) throw new Error("Unknown country");
+    await ingestSourceCategory(erp, countryCode, name || null);
+    setFlash(name ? `Source category "${name}" linked to ${erp} (${countryCode}).` : `No label stored for ${erp}.`);
+    audit(admin.email, "taxonomy.sourcecategory.ingest", `${erp}:${countryCode}=${name}`);
+    revalidatePath("/admin");
   } catch (e) {
     fail(e);
   }

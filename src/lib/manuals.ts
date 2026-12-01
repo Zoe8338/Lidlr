@@ -4,7 +4,8 @@ import https from "node:https";
 import path from "node:path";
 import { prisma } from "./db.ts";
 import { IMAGE_HOST_SUFFIXES, safeFetch } from "./net.ts";
-import { parseDetails } from "./lidl/details.ts";
+import { parseDetails, parseBreadcrumb } from "./lidl/details.ts";
+import { ingestSourcePath } from "./sourcecategories.ts";
 import { translateText, translateTitles, translationEnabled } from "./translate.ts";
 
 const USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
@@ -251,16 +252,30 @@ export async function fetchManuals(
     checked++;
     let found: ParsedManual[] = [];
     let pageHtml: string | null = null;
+    let pageCountry: string | null = null;
     const urls = preferredUrls(product.listings);
     for (const u of urls) {
       const html = await fetchText(u);
-      if (html && !pageHtml) pageHtml = html;
+      if (html && !pageHtml) {
+        pageHtml = html;
+        pageCountry = product.listings.find((l) => l.url === u)?.countryCode ?? null;
+      }
       if (html) found = parseManuals(html);
       await sleep(DELAY_MS);
       if (found.length) break;
     }
     if (pageHtml && !product.description) 
       await describeProduct(product.erpNumber, pageHtml);
+    if (pageHtml && pageCountry) {
+      // capture the category breadcrumb from the page we already fetched —
+      // no extra request; failures never affect the manual run
+      try {
+        const crumbs = parseBreadcrumb(pageHtml);
+        if (crumbs.length) await ingestSourcePath(product.erpNumber, pageCountry, crumbs);
+      } catch {
+        // breadcrumb ingestion is best-effort
+      }
+    }
     if (!pageHtml) {
       // page fetch failed — do NOT mark as checked, so it is retried later
       errors++;

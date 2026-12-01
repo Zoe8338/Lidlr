@@ -19,6 +19,7 @@ model Country {
   lastCrawledAt DateTime?
   lastLeafletAt DateTime?
   listings      Listing[]
+  sourceCategories SourceCategory[]
 }
 
 // Canonical brand taxonomy. A brand with no parent is a top-level brand; a
@@ -53,10 +54,13 @@ model Category {
   children     Category[] @relation("CategoryTree")
   description  String?
   displayOrder Int       @default(0)
+  isActive     Boolean   @default(true)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @default(now()) @updatedAt
   products     ProductCategory[]
   attributes   AttributeDefinition[]
+  translations CategoryTranslation[]
+  mappings     CategoryMapping[]
 
   @@index([parentId])
 }
@@ -65,11 +69,94 @@ model ProductCategory {
   erpNumber  String
   categoryId Int
   assignedBy String    @default("system")
+  // "auto" rows may be recomputed from source-category mappings or title
+  // classification; "verified" rows are admin assignments and are never
+  // overwritten by the automatic classification pass
+  source     String    @default("auto")
   createdAt  DateTime  @default(now())
   product    Product   @relation(fields: [erpNumber], references: [erpNumber], onDelete: Cascade)
   category   Category  @relation(fields: [categoryId], references: [id], onDelete: Cascade)
 
   @@unique([erpNumber, categoryId])
+  @@index([categoryId])
+}
+
+// Original category exactly as the national Lidl website reports it, kept
+// separate from the canonical taxonomy. The Lidl search API exposes only a
+// localised flat category name per product (no IDs, no hierarchy), so the
+// identity is (country, name): the same word in two markets is two rows.
+// Breadcrumb paths captured from product pages (details job) build the
+// parent links when available.
+model SourceCategory {
+  id            Int      @id @default(autoincrement())
+  countryCode   String
+  country       Country  @relation(fields: [countryCode], references: [code])
+  name          String
+  slug          String
+  path          String?
+  parentId      Int?
+  parent        SourceCategory?  @relation("SourceCategoryTree", fields: [parentId], references: [id])
+  children      SourceCategory[] @relation("SourceCategoryTree")
+  language      String?
+  firstSeenAt   DateTime @default(now())
+  lastSeenAt    DateTime @default(now()) @updatedAt
+  products      ProductSourceCategory[]
+  mappings      CategoryMapping[]
+
+  @@unique([countryCode, name])
+  @@index([countryCode])
+  @@index([parentId])
+}
+
+// Product <-> original Lidl category association. Multiple associations per
+// product are allowed (breadcrumb segments + the flat search category); the
+// unique constraint prevents duplicates.
+model ProductSourceCategory {
+  erpNumber        String
+  sourceCategoryId Int
+  assignedAt       DateTime @default(now()) @updatedAt
+  product          Product        @relation(fields: [erpNumber], references: [erpNumber], onDelete: Cascade)
+  sourceCategory   SourceCategory @relation(fields: [sourceCategoryId], references: [id], onDelete: Cascade)
+
+  @@unique([erpNumber, sourceCategoryId])
+  @@index([sourceCategoryId])
+  @@index([erpNumber])
+}
+
+// Canonical category name per language, stored separately from the category
+// identity so translations can vary without creating duplicate categories.
+// The English name lives on Category.name.
+model CategoryTranslation {
+  id         Int      @id @default(autoincrement())
+  categoryId Int
+  language   String
+  name       String
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryId, language])
+  @@index([language])
+}
+
+// Maps an original Lidl category (per country) to a canonical Lidlr category.
+// method: manual | exact | alias | auto. status: approved | pending |
+// rejected | disabled. Approved manual mappings always win; automatic alias
+// mappings never overwrite an approved manual mapping for the same source.
+model CategoryMapping {
+  id               Int      @id @default(autoincrement())
+  sourceCategoryId Int
+  categoryId       Int
+  confidence       Float    @default(1)
+  method           String   @default("manual")
+  status           String   @default("pending")
+  reviewedBy       String?
+  reviewedAt       DateTime?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @default(now()) @updatedAt
+  sourceCategory   SourceCategory @relation(fields: [sourceCategoryId], references: [id], onDelete: Cascade)
+  category         Category       @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceCategoryId, categoryId])
+  @@index([sourceCategoryId])
   @@index([categoryId])
 }
 
@@ -133,6 +220,7 @@ model Product {
   // or "admin" (manual correction, survives crawler updates)
   brandSource   String?
   categories    ProductCategory[]
+  sourceCategories ProductSourceCategory[]
   attributes    ProductAttribute[]
   // title-based classification state: "auto" | "needs_review" | "verified";
   // classifiedTitle is the title the current classification was derived from

@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import { prisma } from "@/lib/db";
 import { CatalogView } from "@/components/CatalogView";
@@ -22,13 +23,26 @@ export default async function CategoryPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const { slug } = await params;
-  const category = await prisma.category.findUnique({ where: { slug } });
+  const category = await prisma.category.findUnique({ where: { slug, isActive: true }, include: { parent: true } });
   if (!category) notFound();
   const sp = await searchParams;
   return (
-    <CatalogView
-      searchParams={sp}
-      preset={{ categorySlug: category.slug, heading: category.name }}
-    />
+    <>
+      <nav aria-label="Breadcrumb" style={{ margin: "16px 0 -14px", fontSize: 13, color: "var(--muted)" }}>
+        <Link href="/products">Products</Link>
+        {category.parent ? (
+          <>
+            {" / "}
+            <Link href={`/category/${category.parent.slug}`}>{category.parent.name}</Link>
+          </>
+        ) : null}
+        {" / "}
+        <span style={{ color: "var(--text)" }}>{category.name}</span>
+      </nav>
+      <CatalogView
+        searchParams={sp}
+        preset={{ categorySlug: category.slug, heading: category.name }}
+      />
+    </>
   );
 }

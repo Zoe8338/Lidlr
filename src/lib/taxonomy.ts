@@ -146,6 +146,153 @@ export const CATEGORY_SEED: CategorySeed[] = [
       { name: "Pet Care", slug: "pet-care" },
     ],
   },
+  {
+    name: "Electronics and Technology",
+    slug: "electronics-technology",
+    children: [
+      { name: "Audio", slug: "audio" },
+      { name: "Computers and Accessories", slug: "computers-accessories" },
+      { name: "Smart Home", slug: "smart-home" },
+      { name: "Consumer Electronics", slug: "consumer-electronics" },
+    ],
+  },
+  {
+    name: "Baby and Children",
+    slug: "baby-children",
+    children: [
+      { name: "Baby Products", slug: "baby-products" },
+      { name: "Toys", slug: "toys" },
+      { name: "Children's Accessories", slug: "childrens-accessories" },
+    ],
+  },
+  {
+    name: "Food and Groceries",
+    slug: "food-groceries",
+    children: [
+      { name: "Food", slug: "food" },
+      { name: "Drinks", slug: "drinks" },
+    ],
+  },
+];
+
+// Canonical category names per language (English lives on Category.name).
+// Starting set curated for the seeded tree — editable in the admin panel;
+// missing languages fall back to English in any consumer.
+export const CATEGORY_TRANSLATION_SEED: { slug: string; language: string; name: string }[] = [
+  { slug: "tools-machinery", language: "de", name: "Werkzeuge & Maschinen" },
+  { slug: "tools-machinery", language: "fr", name: "Outillage & Machines" },
+  { slug: "tools-machinery", language: "es", name: "Herramientas y Máquinas" },
+  { slug: "tools-machinery", language: "it", name: "Utensili e Macchine" },
+  { slug: "tools-machinery", language: "pt", name: "Ferramentas e Máquinas" },
+  { slug: "tools-machinery", language: "nl", name: "Gereedschap & Machines" },
+  { slug: "power-tools", language: "de", name: "Elektrowerkzeuge" },
+  { slug: "power-tools", language: "fr", name: "Outillage électrique" },
+  { slug: "power-tools", language: "es", name: "Herramientas eléctricas" },
+  { slug: "power-tools", language: "it", name: "Elettroutensili" },
+  { slug: "power-tools", language: "pt", name: "Ferramentas elétricas" },
+  { slug: "power-tools", language: "nl", name: "Elektrisch gereedschap" },
+  { slug: "hand-tools", language: "de", name: "Handwerkzeug" },
+  { slug: "hand-tools", language: "fr", name: "Outillage à main" },
+  { slug: "hand-tools", language: "es", name: "Herramientas manuales" },
+  { slug: "hand-tools", language: "it", name: "Utensili manuali" },
+  { slug: "hand-tools", language: "pt", name: "Ferramentas manuais" },
+  { slug: "hand-tools", language: "nl", name: "Handgereedschap" },
+  { slug: "garden-outdoor", language: "de", name: "Garten & Outdoor" },
+  { slug: "garden-outdoor", language: "fr", name: "Jardin & Extérieur" },
+  { slug: "garden-outdoor", language: "es", name: "Jardín y Exterior" },
+  { slug: "garden-outdoor", language: "it", name: "Giardino e Outdoor" },
+  { slug: "garden-outdoor", language: "pt", name: "Jardim e Exterior" },
+  { slug: "garden-outdoor", language: "nl", name: "Tuin & Buiten" },
+  { slug: "garden-machinery", language: "de", name: "Gartenmaschinen" },
+  { slug: "garden-machinery", language: "fr", name: "Machines de jardin" },
+  { slug: "garden-machinery", language: "es", name: "Máquinas de jardín" },
+  { slug: "garden-machinery", language: "it", name: "Macchine da giardino" },
+  { slug: "garden-machinery", language: "pt", name: "Máquinas de jardim" },
+  { slug: "garden-machinery", language: "nl", name: "Tuinmachines" },
+  { slug: "kitchen", language: "de", name: "Küche" },
+  { slug: "kitchen", language: "fr", name: "Cuisine" },
+  { slug: "kitchen", language: "es", name: "Cocina" },
+  { slug: "kitchen", language: "it", name: "Cucina" },
+  { slug: "kitchen", language: "pt", name: "Cozinha" },
+  { slug: "kitchen", language: "nl", name: "Keuken" },
+  { slug: "kitchen-appliances", language: "de", name: "Küchengeräte" },
+  { slug: "kitchen-appliances", language: "fr", name: "Électroménager" },
+  { slug: "kitchen-appliances", language: "es", name: "Electrodomésticos de cocina" },
+  { slug: "kitchen-appliances", language: "it", name: "Elettrodomestici da cucina" },
+  { slug: "kitchen-appliances", language: "pt", name: "Eletrodomésticos de cozinha" },
+  { slug: "kitchen-appliances", language: "nl", name: "Keukenapparatuur" },
+  { slug: "clothing-footwear", language: "de", name: "Bekleidung & Schuhe" },
+  { slug: "clothing-footwear", language: "fr", name: "Vêtements & Chaussures" },
+  { slug: "clothing-footwear", language: "es", name: "Ropa y Calzado" },
+  { slug: "clothing-footwear", language: "it", name: "Abbigliamento e Calzature" },
+  { slug: "clothing-footwear", language: "pt", name: "Vestuário e Calçado" },
+  { slug: "clothing-footwear", language: "nl", name: "Kleding & Schoenen" },
+  { slug: "home", language: "de", name: "Haushalt & Wohnen" },
+  { slug: "home", language: "fr", name: "Maison" },
+  { slug: "home", language: "es", name: "Hogar" },
+  { slug: "home", language: "it", name: "Casa" },
+  { slug: "home", language: "pt", name: "Casa" },
+  { slug: "home", language: "nl", name: "Huishouden" },
+  { slug: "personal-care", language: "de", name: "Drogerie & Beauty" },
+  { slug: "personal-care", language: "fr", name: "Beauté & Santé" },
+  { slug: "personal-care", language: "es", name: "Belleza y Cuidado personal" },
+  { slug: "personal-care", language: "it", name: "Bellezza e Cura personale" },
+  { slug: "personal-care", language: "pt", name: "Beleza e Cuidado pessoal" },
+  { slug: "personal-care", language: "nl", name: "Verzorging & Beauty" },
+  { slug: "lighting-electrical", language: "de", name: "Beleuchtung & Elektrik" },
+  { slug: "lighting-electrical", language: "fr", name: "Éclairage & Électricité" },
+  { slug: "lighting-electrical", language: "es", name: "Iluminación y Electricidad" },
+  { slug: "lighting-electrical", language: "it", name: "Illuminazione ed Elettricità" },
+  { slug: "lighting-electrical", language: "pt", name: "Iluminação e Eletricidade" },
+  { slug: "lighting-electrical", language: "nl", name: "Verlichting & Elektra" },
+  { slug: "cleaning-household", language: "de", name: "Reinigung & Haushalt" },
+  { slug: "cleaning-household", language: "fr", name: "Nettoyage & Ménage" },
+  { slug: "cleaning-household", language: "es", name: "Limpieza del hogar" },
+  { slug: "cleaning-household", language: "it", name: "Pulizia della casa" },
+  { slug: "cleaning-household", language: "pt", name: "Limpeza da casa" },
+  { slug: "cleaning-household", language: "nl", name: "Schoonmaak & Huishouden" },
+  { slug: "automotive", language: "de", name: "Auto & KFZ" },
+  { slug: "automotive", language: "fr", name: "Auto" },
+  { slug: "automotive", language: "es", name: "Automoción" },
+  { slug: "automotive", language: "it", name: "Auto" },
+  { slug: "automotive", language: "pt", name: "Automóvel" },
+  { slug: "automotive", language: "nl", name: "Auto" },
+  { slug: "sports-fitness", language: "de", name: "Sport & Fitness" },
+  { slug: "sports-fitness", language: "fr", name: "Sport & Fitness" },
+  { slug: "sports-fitness", language: "es", name: "Deporte y Fitness" },
+  { slug: "sports-fitness", language: "it", name: "Sport e Fitness" },
+  { slug: "sports-fitness", language: "pt", name: "Desporto e Fitness" },
+  { slug: "sports-fitness", language: "nl", name: "Sport & Fitness" },
+  { slug: "pet-products", language: "de", name: "Haustiere" },
+  { slug: "pet-products", language: "fr", name: "Animalerie" },
+  { slug: "pet-products", language: "es", name: "Mascotas" },
+  { slug: "pet-products", language: "it", name: "Animali" },
+  { slug: "pet-products", language: "pt", name: "Animais" },
+  { slug: "pet-products", language: "nl", name: "Huisdieren" },
+  { slug: "electronics-technology", language: "de", name: "Elektronik & Technik" },
+  { slug: "electronics-technology", language: "fr", name: "Électronique & Technologie" },
+  { slug: "electronics-technology", language: "es", name: "Electrónica y Tecnología" },
+  { slug: "electronics-technology", language: "it", name: "Elettronica e Tecnologia" },
+  { slug: "electronics-technology", language: "pt", name: "Eletrónica e Tecnologia" },
+  { slug: "electronics-technology", language: "nl", name: "Elektronica & Technologie" },
+  { slug: "baby-children", language: "de", name: "Baby & Kind" },
+  { slug: "baby-children", language: "fr", name: "Bébé & Enfant" },
+  { slug: "baby-children", language: "es", name: "Bebé y Niño" },
+  { slug: "baby-children", language: "it", name: "Bambino" },
+  { slug: "baby-children", language: "pt", name: "Bebé e Criança" },
+  { slug: "baby-children", language: "nl", name: "Baby & Kind" },
+  { slug: "food-groceries", language: "de", name: "Lebensmittel" },
+  { slug: "food-groceries", language: "fr", name: "Alimentation" },
+  { slug: "food-groceries", language: "es", name: "Alimentación" },
+  { slug: "food-groceries", language: "it", name: "Alimentari" },
+  { slug: "food-groceries", language: "pt", name: "Alimentação" },
+  { slug: "food-groceries", language: "nl", name: "Levensmiddelen" },
+  { slug: "batteries-chargers", language: "de", name: "Akkus & Ladegeräte" },
+  { slug: "batteries-chargers", language: "fr", name: "Batteries & Chargeurs" },
+  { slug: "batteries-chargers", language: "es", name: "Baterías y Cargadores" },
+  { slug: "batteries-chargers", language: "it", name: "Batterie e Caricatori" },
+  { slug: "batteries-chargers", language: "pt", name: "Baterias e Carregadores" },
+  { slug: "batteries-chargers", language: "nl", name: "Accu's & Laders" },
 ];
 
 export function slugifyTaxon(raw: string): string {
@@ -158,7 +305,7 @@ export function slugifyTaxon(raw: string): string {
 }
 
 // Idempotent: creates missing brands/categories, never renames or deletes.
-export async function seedTaxonomy(): Promise<{ brands: number; categories: number }> {
+export async function seedTaxonomy(): Promise<{ brands: number; categories: number; translations: number }> {
   let brands = 0;
   const brandIds = new Map<string, number>();
   for (const b of BRAND_SEED) {
@@ -200,13 +347,26 @@ export async function seedTaxonomy(): Promise<{ brands: number; categories: numb
     }
   }
   for (const a of ATTRIBUTE_SEED) {
+    const categoryId = a.categorySlug ? catIds.get(a.categorySlug) ?? null : null;
     await prisma.attributeDefinition.upsert({
       where: { slug: a.slug },
       update: {},
-      create: { name: a.name, slug: a.slug, dataType: a.dataType, unit: a.unit ?? null, filterable: true },
+      create: { name: a.name, slug: a.slug, dataType: a.dataType, unit: a.unit ?? null, categoryId, filterable: true },
     });
   }
-  return { brands, categories };
+  let translations = 0;
+  for (const t of CATEGORY_TRANSLATION_SEED) {
+    const categoryId = catIds.get(t.slug);
+    if (!categoryId) continue;
+    const existing = await prisma.categoryTranslation.findUnique({
+      where: { categoryId_language: { categoryId, language: t.language } },
+    });
+    if (!existing) {
+      await prisma.categoryTranslation.create({ data: { categoryId, language: t.language, name: t.name } });
+    }
+    translations++;
+  }
+  return { brands, categories, translations };
 }
 
 // All descendant brand ids of the given ids (including the ids themselves).
@@ -299,7 +459,7 @@ export async function linkProductBrands(): Promise<{ linked: number; upgraded: n
 // Filterable technical attribute definitions seeded alongside the taxonomy.
 // Global (categoryId null) so they stay usable while category assignment is
 // still sparse; admins can re-scope or add category-specific ones at runtime.
-export const ATTRIBUTE_SEED: { name: string; slug: string; dataType: AttributeDataType; unit?: string }[] = [
+export const ATTRIBUTE_SEED: { name: string; slug: string; dataType: AttributeDataType; unit?: string; categorySlug?: string }[] = [
   { name: "Power source", slug: "power-source", dataType: "text" },
   { name: "Voltage", slug: "voltage", dataType: "number", unit: "V" },
   { name: "Power", slug: "power", dataType: "number", unit: "W" },
@@ -310,6 +470,12 @@ export const ATTRIBUTE_SEED: { name: string; slug: string; dataType: AttributeDa
   { name: "Speed", slug: "speed", dataType: "number", unit: "rpm" },
   { name: "Disc diameter", slug: "disc-diameter", dataType: "number", unit: "mm" },
   { name: "Cutting diameter", slug: "cutting-diameter", dataType: "number", unit: "mm" },
+  { name: "Cutting width", slug: "cutting-width", dataType: "number", unit: "cm", categorySlug: "garden-machinery" },
+  { name: "Lumens", slug: "lumens", dataType: "number", unit: "lm", categorySlug: "indoor-lighting" },
+  { name: "Colour temperature", slug: "colour-temperature", dataType: "number", unit: "K", categorySlug: "lighting-electrical" },
+  { name: "Capacity", slug: "capacity-l", dataType: "number", unit: "L", categorySlug: "kitchen-appliances" },
+  { name: "Gender", slug: "gender", dataType: "text", categorySlug: "clothing-footwear" },
+  { name: "Size", slug: "size", dataType: "text", categorySlug: "clothing-footwear" },
 ];
 
 export const ATTRIBUTE_DATA_TYPES = ["text", "number", "boolean"] as const;

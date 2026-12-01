@@ -482,6 +482,28 @@ existing products in batches. Attribute values an admin saves via
 overwritten by re-classification; conflicting evidence (e.g. battery + mains
 words in one title) puts the product in the needs-review queue.
 
+## Source categories & European category mapping
+
+The Lidl search API only exposes a localised flat category name per product
+(no IDs, no hierarchy), so Lidlr stores the original labels per country in
+`SourceCategory` (identity = country + name, never translated or rewritten)
+with `ProductSourceCategory` links, and captures real category hierarchies
+(breadcrumbs) from product pages during the details/manuals job — no extra
+requests. Canonical categories come from the admin-editable tree; source
+categories are mapped to it via `CategoryMapping` (methods: manual / exact /
+alias / auto; statuses: approved / pending / rejected / disabled). A curated
+multilingual alias dictionary (`CATEGORY_ALIAS_SEED`) proposes automatic
+mappings for exact dictionary matches only — everything else stays in the
+admin review queue, and approved manual mappings always win. Canonical
+category names carry per-language `CategoryTranslation` rows (seeded DE/FR/
+ES/IT/PT/NL, editable in the admin panel); the UI itself stays English.
+
+Product category assignment priority: admin-verified assignment → approved
+source-category mappings → title-based classification → unclassified. After
+deploying, run **Seed taxonomy** (adds the new tables' seed data), then
+**Auto-map from alias dictionary** and **Assign categories (next 500)** on the
+admin Taxonomy tab repeatedly until both report 0 remaining.
+
 ## Automated tests
 
 `npm test` resets a dedicated SQLite test database, seeds fixtures with

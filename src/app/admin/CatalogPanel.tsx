@@ -15,7 +15,13 @@ import {
   adminSaveAttribute,
   adminSaveAttributeValue,
   adminReclassify,
+  adminAutoMapCategories,
+  adminApplyCategoryMappings,
+  adminMapSourceCategory,
+  adminSetMappingStatus,
+  adminSaveCategoryTranslation,
 } from "./catalogActions";
+import { getSourceCategoryStats } from "@/lib/sourcecategories";
 
 // Admin "Catalogue" tab: taxonomy management (brands, categories, attributes),
 // country/listing diagnostics and review queues. Everything here is opt-in —
@@ -41,7 +47,7 @@ function Stat({ label, value, hint, warn }: { label: string; value: number | str
 }
 
 export async function CatalogPanel() {
-  const [d, brands, categories, attributes, unknownBrandProducts, uncategorised, classStates, needsReview] = await Promise.all([
+  const [d, brands, categories, attributes, unknownBrandProducts, uncategorised, classStates, needsReview, scStats, unmappedSc, recentMappings] = await Promise.all([
     getDiagnostics(),
     prisma.brand.findMany({ orderBy: [{ parentId: "asc" }, { name: "asc" }], include: { _count: { select: { products: true } } } }),
     prisma.category.findMany({ orderBy: [{ displayOrder: "asc" }, { name: "asc" }], include: { _count: { select: { products: true } } } }),
@@ -50,6 +56,22 @@ export async function CatalogPanel() {
     prisma.product.findMany({ where: { removed: false, categories: { none: {} } }, select: { erpNumber: true, title: true }, take: 10, orderBy: { lastSeen: "desc" } }),
     prisma.product.groupBy({ by: ["classificationState"], where: { removed: false }, _count: { _all: true } }),
     prisma.product.findMany({ where: { removed: false, classificationState: "needs_review" }, select: { erpNumber: true, title: true, brandName: true }, take: 10, orderBy: { lastSeen: "desc" } }),
+    getSourceCategoryStats(),
+    prisma.sourceCategory.findMany({
+      where: { mappings: { none: { status: { in: ["approved", "pending"] } } } },
+      select: { id: true, name: true, slug: true, path: true, countryCode: true, _count: { select: { products: true } } },
+      orderBy: [{ countryCode: "asc" }, { name: "asc" }],
+      take: 12,
+    }),
+    prisma.categoryMapping.findMany({
+      orderBy: { updatedAt: "desc" },
+      take: 10,
+      select: {
+        id: true, method: true, status: true, confidence: true,
+        sourceCategory: { select: { name: true, countryCode: true } },
+        category: { select: { name: true } },
+      },
+    }),
   ]);
   const classCount = (state: string | null) => classStates.find((s) => s.classificationState === state)?._count._all ?? 0;
   const classifiedTotal = classStates.reduce((sum, s) => sum + s._count._all, 0);
@@ -218,6 +240,7 @@ export async function CatalogPanel() {
                         {catRoots.filter((x) => x.id !== c.id).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
                       </select>
                       <input name="displayOrder" type="number" defaultValue={c.displayOrder} style={{ width: 70 }} aria-label="Display order" />
+                      <label style={{ fontSize: 11, display: "flex", alignItems: "center", gap: 4 }}><input type="checkbox" name="isActive" defaultChecked={c.isActive} />active</label>
                       <button className="button ghost" type="submit">Save</button>
                     </form>
                   </td>
@@ -235,6 +258,7 @@ export async function CatalogPanel() {
                           {catRoots.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
                         </select>
                         <input name="displayOrder" type="number" defaultValue={s.displayOrder} style={{ width: 70 }} aria-label="Display order" />
+                        <label style={{ fontSize: 11, display: "flex", alignItems: "center", gap: 4 }}><input type="checkbox" name="isActive" defaultChecked={s.isActive} />active</label>
                         <button className="button ghost" type="submit">Save</button>
                       </form>
                     </td>
@@ -309,6 +333,115 @@ export async function CatalogPanel() {
         <label className="field"><span>Attribute</span><select name="attributeId" required>{attributes.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.dataType}{a.unit ? `, ${a.unit}` : ""})</option>)}</select></label>
         <label className="field"><span>Value</span><input name="value" maxLength={100} placeholder="e.g. 20 (number), Brushless (text), yes/no (boolean)" /></label>
         <button className="button" type="submit">Save verified value</button>
+      </form>
+
+      <h2 style={{ fontSize: 17, margin: "18px 0 8px" }}>Lidl source categories</h2>
+      <p className="meta">Original category labels exactly as each national Lidl site reports them (identity = country + name; the source API has no category IDs). Mapped to canonical categories via approved mappings; unmapped names stay in the review queue below.</p>
+
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))" }}>
+        <Stat label="Source categories" value={scStats.total} hint="across all countries" />
+        <Stat label="Unmapped" value={scStats.unmapped} hint="need a canonical mapping" warn={scStats.unmapped > 0} />
+      </div>
+
+      <div className="toolbar" style={{ marginTop: 10 }}>
+        <form action={adminAutoMapCategories}>
+          <button className="button" type="submit">Auto-map from alias dictionary</button>
+        </form>
+        <form action={adminApplyCategoryMappings}>
+          <button className="button" type="submit">Assign categories (next 500)</button>
+        </form>
+      </div>
+
+      {scStats.byCountry.length ? (
+        <div className="table-scroll" style={{ marginTop: 10 }}>
+          <table className="pp-table">
+            <thead>
+              <tr><th>Country</th><th>Source categories</th><th>Unmapped</th></tr>
+            </thead>
+            <tbody>
+              {scStats.byCountry.map((c) => (
+                <tr key={c.code}>
+                  <td>{countryFlag(c.code)} {c.code}</td>
+                  <td>{c.total}</td>
+                  <td>{c.unmapped}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="meta">No source categories captured yet — they appear as crawls run.</p>
+      )}
+
+      {unmappedSc.length ? (
+        <div className="card" style={{ padding: 14, marginTop: 12 }}>
+          <div className="title">Review: unmapped source categories</div>
+          <table className="pp-table" style={{ marginTop: 8 }}>
+            <thead>
+              <tr><th>Country</th><th>Original name</th><th>Path</th><th>Products</th><th>Map to</th></tr>
+            </thead>
+            <tbody>
+              {unmappedSc.map((sc) => (
+                <tr key={sc.id}>
+                  <td>{sc.countryCode}</td>
+                  <td className="pp-code">{sc.name}</td>
+                  <td className="pp-code" style={{ fontSize: 11 }}>{sc.path ?? "—"}</td>
+                  <td>{sc._count?.products ?? 0}</td>
+                  <td>
+                    <form action={adminMapSourceCategory} style={{ display: "flex", gap: 6 }}>
+                      <input type="hidden" name="sourceCategoryId" value={sc.id} />
+                      <select name="categoryId" required aria-label={`Canonical category for ${sc.name}`}>
+                        {categories.map((c) => <option key={c.id} value={c.id}>{c.parentId ? `↳ ${c.name}` : c.name}</option>)}
+                      </select>
+                      <button className="button ghost" type="submit">Map</button>
+                    </form>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+
+      {recentMappings.length ? (
+        <div className="table-scroll" style={{ marginTop: 12 }}>
+          <div className="title" style={{ marginBottom: 6 }}>Latest mappings</div>
+          <table className="pp-table">
+            <thead>
+              <tr><th>Source</th><th>Country</th><th>Canonical</th><th>Method</th><th>Status</th><th>Review</th></tr>
+            </thead>
+            <tbody>
+              {recentMappings.map((m) => (
+                <tr key={m.id}>
+                  <td className="pp-code">{m.sourceCategory.name}</td>
+                  <td>{m.sourceCategory.countryCode}</td>
+                  <td>{m.category.name}</td>
+                  <td>{m.method} ({Math.round(m.confidence * 100)}%)</td>
+                  <td>{m.status}</td>
+                  <td style={{ display: "flex", gap: 4 }}>
+                    {m.status !== "approved" ? (
+                      <form action={adminSetMappingStatus}><input type="hidden" name="mappingId" value={m.id} /><input type="hidden" name="status" value="approved" /><button className="button ghost" style={{ fontSize: 11, padding: "2px 8px" }} type="submit">Approve</button></form>
+                    ) : null}
+                    {m.status !== "rejected" ? (
+                      <form action={adminSetMappingStatus}><input type="hidden" name="mappingId" value={m.id} /><input type="hidden" name="status" value="rejected" /><button className="button ghost" style={{ fontSize: 11, padding: "2px 8px" }} type="submit">Reject</button></form>
+                    ) : null}
+                    {m.status !== "disabled" ? (
+                      <form action={adminSetMappingStatus}><input type="hidden" name="mappingId" value={m.id} /><input type="hidden" name="status" value="disabled" /><button className="button ghost" style={{ fontSize: 11, padding: "2px 8px" }} type="submit">Disable</button></form>
+                    ) : null}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+
+      <form action={adminSaveCategoryTranslation} className="card" style={{ padding: 14, marginTop: 12, maxWidth: 460 }}>
+        <div className="title">Add / edit category translation</div>
+        <label className="field"><span>Category</span><select name="categoryId" required>{categories.map((c) => <option key={c.id} value={c.id}>{c.parentId ? `↳ ${c.name}` : c.name}</option>)}</select></label>
+        <label className="field"><span>Language (2-letter code)</span><input name="language" required maxLength={2} pattern="[a-zA-Z]{2}" placeholder="de / fr / pt / ..." /></label>
+        <label className="field"><span>Translated name</span><input name="name" required maxLength={120} placeholder="Elektrowerkzeuge" /></label>
+        <button className="button" type="submit">Save translation</button>
       </form>
 
       <h2 style={{ fontSize: 17, margin: "18px 0 8px" }}>Technical attributes</h2>

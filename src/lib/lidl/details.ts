@@ -38,6 +38,51 @@ function firstMatch(html: string, re: RegExp): string | null {
 
 export type ProductDetails = { description?: string; specs?: { k: string; v: string }[] };
 
+// localised "home" breadcrumb roots to drop
+const BREADCRUMB_ROOT = /^(home|startseite|start|accueil|inicio|início|prima|homepage|startpagina| home page)$/i;
+
+// Category breadcrumb from an already-fetched product page. Lidl pages embed
+// a JSON-LD BreadcrumbList (preferred) and/or a nav.breadcrumb anchor chain;
+// both are tolerated, malformed blocks are skipped. Returns [] when the page
+// has no usable breadcrumb so callers can proceed without source categories.
+export function parseBreadcrumb(html: string): string[] {
+  const take = (names: (string | undefined)[]) => {
+    const clean = names
+      .filter((n): n is string => typeof n === "string" && n.trim().length > 0)
+      .map((n) => stripHtml(n).replace(/\s+/g, " ").trim())
+      .filter((n) => n.length > 0 && n.length <= 120);
+    while (clean.length && BREADCRUMB_ROOT.test(clean[0])) clean.shift();
+    return clean;
+  };
+  for (const m of html.matchAll(/<script[^>]*type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const j = JSON.parse(m[1].trim()) as unknown;
+      const candidates = Array.isArray(j) ? j : [j];
+      for (const node of candidates) {
+        const list = node as { "@type"?: string; itemListElement?: unknown[] };
+        if (list?.["@type"] !== "BreadcrumbList" || !Array.isArray(list.itemListElement)) continue;
+        const names = take(
+          list.itemListElement.map((e) => {
+            const el = e as { name?: unknown; item?: { name?: unknown } | string };
+            if (typeof el === "string") return el;
+            if (el?.item && typeof el.item === "object") return (el.item.name ?? el.name) as string | undefined;
+            return (el?.name ?? undefined) as string | undefined;
+          }),
+        );
+        if (names.length) return names;
+      }
+    } catch {
+      // malformed JSON-LD — try the next block
+    }
+  }
+  const nav = html.match(/<nav[^>]*class="[^"]*breadcrumb[^"]*"[^>]*>([\s\S]*?)<\/nav>/i);
+  if (nav) {
+    const names = take([...nav[1].matchAll(/<a[^>]*>([\s\S]*?)<\/a>/gi)].map((m) => m[1]));
+    if (names.length) return names;
+  }
+  return [];
+}
+
 // headings that end the intro copy on localised Lidl pages
 const FEATURE_HEADING =
   /\b(Eigenschaften|Ausstattung|Features|Feature|Caractéristiques|Características|Caratteristiche|Właściwości|Funkcje|Specifikace|Specificații|Technische Daten|Dane techniczne)\b/;
