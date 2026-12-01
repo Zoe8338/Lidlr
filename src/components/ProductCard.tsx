@@ -15,7 +15,11 @@ export type CardProduct = {
 export type CardListing = {
   countryCode: string;
   currentPrice: number | null;
+  // EUR-normalised copies written at crawl/backfill time; conversion via the
+  // current fx rates is only a fallback for rows written before these existed
+  currentPriceEur?: number | null;
   oldPrice?: number | null;
+  oldPriceEur?: number | null;
   currency?: string | null;
   stockOk: boolean;
   promo?: string | null;
@@ -23,14 +27,19 @@ export type CardListing = {
 };
 
 export async function ProductCard({ product, listing }: { product: CardProduct; listing?: CardListing }) {
-  const fx: FxRates | null = listing?.currentPrice != null ? await getFxRates() : null;
   const local = listing?.currentPrice ?? null;
   const eur =
-    listing?.currentPrice != null && fx && listing.currency
-      ? convert(listing.currentPrice, listing.currency, "EUR", fx)
-      : null;
+    listing?.currentPriceEur != null
+      ? listing.currentPriceEur
+      : listing?.currentPrice != null && listing.currency && listing.currency !== "EUR"
+        ? convert(listing.currentPrice, listing.currency, "EUR", (await getFxRates()) as FxRates)
+        : listing?.currentPrice ?? null;
   const eurWas =
-    listing?.oldPrice != null && fx && listing?.currency ? convert(listing.oldPrice, listing.currency, "EUR", fx) : null;
+    listing?.oldPriceEur != null
+      ? listing.oldPriceEur
+      : listing?.oldPrice != null && listing.currency && listing.currency !== "EUR"
+        ? convert(listing.oldPrice, listing.currency, "EUR", (await getFxRates()) as FxRates)
+        : null;
 
   const img = product.imageSrcs?.[0] ?? product.imageUrl ?? null;
   return (

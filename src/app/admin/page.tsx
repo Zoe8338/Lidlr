@@ -39,6 +39,7 @@ import {
   adminSaveSpecs,
 } from "./productActions";
 import { adminImportParkPrice, adminMergeProducts, adminMergeSuggestion } from "./mergeActions";
+import { CatalogPanel } from "./CatalogPanel";
 import { findMergeSuggestions } from "@/lib/merge";
 import { ToastStack, type ToastItem } from "@/components/Toast";
 import { AutoRefresh } from "@/components/AutoRefresh";
@@ -57,6 +58,7 @@ const TAB_GROUPS: { label: string; tabs: readonly (readonly [string, string, str
     label: "Catalogue",
     tabs: [
       ["products", "Products", "products"],
+      ["catalog", "Taxonomy", "quality"],
       ["quality", "Data quality", "quality"],
       ["prices", "Price monitoring", "prices"],
       ["leaflets", "Leaflets", "leaflets"],
@@ -1824,6 +1826,7 @@ export default async function AdminPage({
       {tab === "overview" ? <Overview /> : null}
       {tab === "audit" ? <Audit page={page} /> : null}
       {tab === "products" ? <Products q={q} filter={filter} page={ppage} keep={keep} drop={drop} /> : null}
+      {tab === "catalog" ? <CatalogPanel /> : null}
       {tab === "quality" ? <Quality /> : null}
       {tab === "prices" ? <Prices /> : null}
       {tab === "leaflets" ? <Leaflets cc={cc} /> : null}
