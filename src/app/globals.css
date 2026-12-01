@@ -465,6 +465,21 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
   }
 }
 
+/* Health check spinner (admin Overview, while checks run in the background) */
+.health-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: health-spin 0.8s linear infinite;
+  vertical-align: -2px;
+}
+@keyframes health-spin {
+  to { transform: rotate(360deg); }
+}
+
 /* Admin dashboard tabs */
 .admin-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin: 16px 0; }
 .admin-tab {

@@ -10,7 +10,6 @@ import { currentAdmin, roleCan, adminRole, type AdminRole } from "@/lib/admin";
 import { COUNTRIES } from "@/lib/lidl/catalog";
 import { enabledCountries } from "@/lib/countries";
 import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
-import { systemHealth, type HealthCheck } from "@/lib/health";
 import { recentJobRuns } from "@/lib/jobs";
 import {
   adminCancelJob,
@@ -42,6 +41,7 @@ import {
 import { adminImportParkPrice, adminMergeProducts, adminMergeSuggestion } from "./mergeActions";
 import { findMergeSuggestions } from "@/lib/merge";
 import { ToastStack, type ToastItem } from "@/components/Toast";
+import HealthPanel from "./HealthPanel";
 
 export const dynamic = "force-dynamic";
 
@@ -129,31 +129,6 @@ async function AdminToasts() {
   return <ToastStack items={items} />;
 }
 
-const HEALTH_COLORS: Record<HealthCheck["state"], string> = {
-  ok: "#1a7f37",
-  warn: "#b58105",
-  fail: "crimson",
-  unknown: "#6b7280",
-};
-
-function HealthPanel({ checks }: { checks: HealthCheck[] }) {
-  return (
-    <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))" }}>
-      {checks.map((c) => (
-        <div key={c.key} className="card" style={{ padding: 14 }}>
-          <div className="title">
-            <span style={{ color: HEALTH_COLORS[c.state] }}>●</span> {c.label}
-          </div>
-          <div className="meta" style={{ textTransform: "capitalize" }}>
-            {c.state}
-          </div>
-          <div className="meta">{c.detail}</div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 function JobRunsTable({ runs }: { runs: Awaited<ReturnType<typeof recentJobRuns>> }) {
   if (!runs.length) return <div className="meta">No jobs have run yet.</div>;
   const badgeColor = (r: Awaited<ReturnType<typeof recentJobRuns>>[number]) =>
@@ -189,7 +164,7 @@ function JobRunsTable({ runs }: { runs: Awaited<ReturnType<typeof recentJobRuns>
 }
 
 async function Overview() {
-  const [products, noTitle, noDesc, leaflets, offers, users, trackings, countryRows, health, runs] = await Promise.all([
+  const [products, noTitle, noDesc, leaflets, offers, users, trackings, countryRows, runs] = await Promise.all([
     prisma.product.count(),
     prisma.product.count({ where: { titleEn: null } }),
     prisma.product.count({ where: { description: null } }),
@@ -198,7 +173,6 @@ async function Overview() {
     prisma.user.count(),
     prisma.tracking.count(),
     prisma.country.findMany(),
-    systemHealth(),
     recentJobRuns(8),
   ]);
   const stateByCode = new Map(countryRows.map((c) => [c.code, c]));
@@ -221,7 +195,7 @@ async function Overview() {
         ))}
       </div>
       <h2 style={{ marginTop: 24 }}>System health</h2>
-      <HealthPanel checks={health} />
+      <HealthPanel />
       <h2 style={{ marginTop: 24 }}>Recent background jobs</h2>
       <JobRunsTable runs={runs} />
       <h2 style={{ marginTop: 24 }}>Crawler state per country</h2>

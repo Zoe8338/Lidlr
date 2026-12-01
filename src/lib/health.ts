@@ -14,44 +14,50 @@ export type HealthCheck = { key: string; label: string; state: HealthState; deta
 
 const DATA_DIR = () => path.resolve(process.env.DATA_DIR || "data");
 
-// Bounded walk: gives up after MAX_FILES entries so a huge data dir can never
-// block a page render.
-const MAX_FILES = 20000;
+const fsp = fs.promises;
 
-function dirStats(dir: string): { files: number; bytes: number; truncated: boolean } {
-  let files = 0;
-  let bytes = 0;
+// Bounded walk: gives up after MAX_FILES entries so a huge data dir can never
+// dominate a page render. Async (readdir/stat via promises, stat in batches)
+// so it doesn't block the event loop, and cached for STORAGE_TTL_MS because
+// exact file counts are not time-critical.
+const MAX_FILES = 20000;
+const STORAGE_TTL_MS = 10 * 60 * 1000;
+const gStorage = globalThis as unknown as { __lidlrStorageHealth?: { at: number; check: HealthCheck } };
+
+async function dirStats(dir: string): Promise<{ files: number; bytes: number; truncated: boolean }> {
+  const files: string[] = [];
   let truncated = false;
-  const walk = (d: string) => {
-    if (truncated || files >= MAX_FILES) {
+  const dirs = [dir];
+  while (dirs.length) {
+    if (files.length >= MAX_FILES) {
       truncated = true;
-      return;
+      break;
     }
+    const d = dirs.pop()!;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(d, { withFileTypes: true });
+      entries = await fsp.readdir(d, { withFileTypes: true });
     } catch {
-      return;
+      continue;
     }
     for (const e of entries) {
-      if (files >= MAX_FILES) {
+      if (files.length >= MAX_FILES) {
         truncated = true;
-        return;
+        break;
       }
       const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.isFile()) {
-        try {
-          files++;
-          bytes += fs.statSync(p).size;
-        } catch {
-          // vanished mid-walk — ignore
-        }
-      }
+      if (e.isDirectory()) dirs.push(p);
+      else if (e.isFile()) files.push(p);
     }
-  };
-  walk(dir);
-  return { files, bytes, truncated };
+  }
+  let bytes = 0;
+  for (let i = 0; i < files.length; i += 200) {
+    const sizes = await Promise.all(
+      files.slice(i, i + 200).map((p) => fsp.stat(p).then((st) => st.size).catch(() => 0)),
+    );
+    bytes += sizes.reduce((a, b) => a + b, 0);
+  }
+  return { files: files.length, bytes, truncated };
 }
 
 function fmtGB(bytes: number): string {
@@ -95,16 +101,22 @@ async function dbCheck(): Promise<HealthCheck> {
 }
 
 async function storageCheck(): Promise<HealthCheck> {
+  const cached = gStorage.__lidlrStorageHealth;
+  if (cached && Date.now() - cached.at < STORAGE_TTL_MS) return cached.check;
   try {
-    const parts = [
+    const subs = [
       ["images", "images"],
       ["leaflets", "leaflets"],
       ["manuals", "manuals"],
-    ].map(([label, sub]) => {
-      const s = dirStats(path.join(DATA_DIR(), sub));
+    ] as const;
+    const stats = await Promise.all(subs.map(([, sub]) => dirStats(path.join(DATA_DIR(), sub))));
+    const parts = subs.map(([label], i) => {
+      const s = stats[i];
       return `${s.files} ${label} files · ${fmtGB(s.bytes)}${s.truncated ? "+" : ""}`;
     });
-    return { key: "storage", label: "Storage", state: "ok", detail: parts.join(" · ") };
+    const check: HealthCheck = { key: "storage", label: "Storage", state: "ok", detail: parts.join(" · ") };
+    gStorage.__lidlrStorageHealth = { at: Date.now(), check };
+    return check;
   } catch {
     return { key: "storage", label: "Storage", state: "unknown", detail: "data directory could not be read" };
   }
@@ -117,22 +129,24 @@ async function translateCheck(): Promise<HealthCheck> {
   const base = (process.env.ARGOS_URL || "").trim().replace(/\/$/, "");
   let lastErr: unknown = null;
   // Docker's embedded DNS answers EAI_AGAIN for a few seconds after a
-  // compose up — retry so a container that is merely still settling doesn't
-  // render as a hard failure.
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // compose up — retry once so a container that is merely still settling
+  // doesn't render as a hard failure. Keep the total probe short: the
+  // Overview loads this endpoint in the background while the page shows
+  // spinner placeholders.
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const r = await fetch(`${base}/translate`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ q: "test", source: "auto", target: process.env.TRANSLATE_TARGET || "en", format: "text" }),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(2500),
       });
       if (r.ok) return { key: "translate", label: "Translation sidecar", state: "ok", detail: `answered a test request (${base})` };
       if (r.status === 503) return { key: "translate", label: "Translation sidecar", state: "warn", detail: `reachable but still loading models (HTTP 503) — retry in a few minutes` };
       return { key: "translate", label: "Translation sidecar", state: "fail", detail: `HTTP ${r.status} from ${base}` };
     } catch (e) {
       lastErr = e;
-      if (attempt < 2) await new Promise((res) => setTimeout(res, 2000));
+      if (attempt < 1) await new Promise((res) => setTimeout(res, 500));
     }
   }
   return { key: "translate", label: "Translation sidecar", state: "fail", detail: `${fetchErrText(lastErr)} — ${base} unreachable after retries; is the lidlr-translate container up?` };
