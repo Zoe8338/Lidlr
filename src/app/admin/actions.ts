@@ -112,11 +112,27 @@ async function runAdminJob(formData: FormData) {
       );
       break;
     case "titles": {
-      await runJob("translate everything", "titles", null, requestedBy, async (job) => {
+      // optional scope: one storefront country OR one source language (a
+      // language expands to every enabled storefront using it); empty = all
+      const tcc = String(formData.get("tcc") || "").trim().toUpperCase();
+      const tlang = String(formData.get("tlang") || "").trim().toLowerCase();
+      let scopeCountries: string[] | undefined;
+      let scopeLabel: string | null = null;
+      if (tlang && tlang !== "ALL") {
+        scopeCountries = COUNTRIES.filter((c) => c.enabled && c.locale.split("_")[0] === tlang).map((c) => c.code);
+        if (!scopeCountries.length) throw new Error("Unknown language");
+        scopeLabel = `lang:${tlang}`;
+      } else if (tcc && tcc !== "ALL") {
+        if (!COUNTRIES.some((c) => c.enabled && c.code === tcc)) throw new Error("Unknown or disabled country code");
+        scopeCountries = [tcc];
+        scopeLabel = tcc;
+      }
+      await runJob(`translate everything${scopeLabel ? ` (${scopeLabel})` : ""}`, "titles", scopeLabel, requestedBy, async (job) => {
         const { translateEverything } = await import("@/lib/translateAll");
         const lines: string[] = [];
         const r = await translateEverything({
           max,
+          countries: scopeCountries,
           shouldStop: job.cancelled,
           log: (line) => {
             lines.push(line);

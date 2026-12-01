@@ -239,6 +239,12 @@ async function Jobs({ page }: { page: number }) {
   const limitInput = (placeholder: string) => (
     <input className="input" name="max" type="number" placeholder={placeholder} min={1} />
   );
+  // distinct source languages across the enabled storefronts (for the
+  // translate-everything language scope)
+  const langNames = new Intl.DisplayNames(["en"], { type: "language" });
+  const langOptions = [...new Map(enabled.map((c) => [c.locale.split("_")[0], c.code])).entries()]
+    .map(([lang, sampleCc]) => ({ code: lang, label: `${langNames.of(lang) ?? lang} (${lang})`, sampleCc }))
+    .sort((a, b) => a.label.localeCompare(b.label));
   const confirmBox = (
     <label className="check">
       <input type="checkbox" name="confirm" required />
@@ -280,8 +286,22 @@ async function Jobs({ page }: { page: number }) {
         <span className="meta">
           Fills every missing English text: product titles, descriptions, spec
           tables, price-table stock + promo texts, and leaflet-offer titles.
-          Idempotent — only untranslated rows are touched.
+          Idempotent — only untranslated rows are touched. Optionally scope the
+          pass to one storefront country or one source language; leave both on
+          “all” to cover everything.
         </span>
+        <select name="tcc" defaultValue="ALL" className="input">
+          <option value="ALL">All countries</option>
+          {enabled.map((c) => (
+            <option key={c.code} value={c.code}>{countryFlag(c.code)} {c.code}</option>
+          ))}
+        </select>
+        <select name="tlang" defaultValue="ALL" className="input">
+          <option value="ALL">All languages</option>
+          {langOptions.map((l) => (
+            <option key={l.code} value={l.code}>{l.label}</option>
+          ))}
+        </select>
         {limitInput("limit (default 500)")}
         <button className="button" type="submit">Run translation pass</button>
       </form>

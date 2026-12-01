@@ -25,9 +25,13 @@ async function batchShortTexts(
   return map;
 }
 
-export async function translateEverything(opts: { max?: number; log?: (s: string) => void; shouldStop?: () => boolean } = {}): Promise<TranslateAllSummary> {
+export async function translateEverything(opts: { max?: number; countries?: string[]; log?: (s: string) => void; shouldStop?: () => boolean } = {}): Promise<TranslateAllSummary> {
   const log = opts.log ?? ((s: string) => console.log(`[translate-all] ${s}`));
   const cap = opts.max ?? Number(process.env.TRANSLATE_BACKFILL_PER_RUN || 500);
+  // optional scope: only touch products/listings/leaflets of these storefront
+  // country codes (empty/undefined = everything)
+  const countries = opts.countries?.map((c) => c.trim().toUpperCase()).filter(Boolean) ?? [];
+  const productScope = countries.length ? { listings: { some: { countryCode: { in: countries } } } } : {};
   const summary: TranslateAllSummary = {
     titles: { total: 0, done: 0 },
     descriptions: { total: 0, done: 0 },
@@ -39,13 +43,13 @@ export async function translateEverything(opts: { max?: number; log?: (s: string
   if (!translationEnabled()) return summary;
 
   // --- 1. product titles -----------------------------------------------------
-  const titleTotal = await prisma.product.count({ where: { titleEn: null } });
+  const titleTotal = await prisma.product.count({ where: { titleEn: null, ...productScope } });
   summary.titles.total = titleTotal;
   if (titleTotal) {
     const take = Math.min(titleTotal, cap);
-    log(`titles: ${take}/${titleTotal} to translate`);
+    log(`titles: ${take}/${titleTotal} to translate${countries.length ? ` (countries: ${countries.join(", ")})` : ""}`);
     const products = await prisma.product.findMany({
-      where: { titleEn: null },
+      where: { titleEn: null, ...productScope },
       select: { erpNumber: true, title: true },
       orderBy: { lastSeen: "desc" },
       take,
@@ -65,13 +69,13 @@ export async function translateEverything(opts: { max?: number; log?: (s: string
   }
 
   // --- 2. descriptions + spec tables ------------------------------------------
-  const descTotal = await prisma.product.count({ where: { description: { not: null }, descriptionEn: null } });
+  const descTotal = await prisma.product.count({ where: { description: { not: null }, descriptionEn: null, ...productScope } });
   summary.descriptions.total = descTotal;
   if (descTotal) {
     const take = Math.min(descTotal, Math.max(50, Math.floor(cap / 2)));
     log(`descriptions: ${take}/${descTotal} to translate`);
     const products = await prisma.product.findMany({
-      where: { description: { not: null }, descriptionEn: null },
+      where: { description: { not: null }, descriptionEn: null, ...productScope },
       select: { erpNumber: true, description: true },
       orderBy: { lastSeen: "desc" },
       take,
@@ -83,13 +87,13 @@ export async function translateEverything(opts: { max?: number; log?: (s: string
       summary.descriptions.done++;
     }
   }
-  const specsTotal = await prisma.product.count({ where: { specs: { not: null }, specsEn: null } });
+  const specsTotal = await prisma.product.count({ where: { specs: { not: null }, specsEn: null, ...productScope } });
   summary.specs.total = specsTotal;
   if (specsTotal) {
     const take = Math.min(specsTotal, Math.max(50, Math.floor(cap / 2)));
     log(`spec tables: ${take}/${specsTotal} to translate`);
     const products = await prisma.product.findMany({
-      where: { specs: { not: null }, specsEn: null },
+      where: { specs: { not: null }, specsEn: null, ...productScope },
       select: { erpNumber: true, specs: true },
       orderBy: { lastSeen: "desc" },
       take,
@@ -109,7 +113,11 @@ export async function translateEverything(opts: { max?: number; log?: (s: string
     ["promo", "promoEn", summary.promos],
   ] as const) {
     const rows = await prisma.listing.findMany({
-      where: { [field]: { not: null }, [enField]: null },
+      where: {
+        [field]: { not: null },
+        [enField]: null,
+        ...(countries.length ? { countryCode: { in: countries } } : {}),
+      },
       select: { [field]: true },
       distinct: [field],
     });
@@ -127,7 +135,13 @@ export async function translateEverything(opts: { max?: number; log?: (s: string
   // --- 4. leaflet-offer titles (current + upcoming leaflets) -------------------
   const now = new Date();
   const offerRows = await prisma.leafletOffer.findMany({
-    where: { titleEn: null, leaflet: { OR: [{ validUntil: { gte: now } }, { validUntil: null }] } },
+    where: {
+      titleEn: null,
+      leaflet: {
+        OR: [{ validUntil: { gte: now } }, { validUntil: null }],
+        ...(countries.length ? { countryCode: { in: countries } } : {}),
+      },
+    },
     select: { title: true },
     distinct: ["title"],
   });
