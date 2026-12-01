@@ -6,11 +6,18 @@
 // restarts and holds across multiple app replicas — unlike the previous
 // process-local globalThis status.
 //
-// Cancellation is cooperative: cancelling sets cancelRequestedAt on the
+// Cancellation is cooperative first: cancelling sets cancelRequestedAt on the
 // JobRun row and flips an in-process flag that job functions poll through
 // their shouldStop checkpoints (per country / product / chunk loops). The
 // job stops at the next checkpoint, the partial result is kept as the run
 // detail and the status becomes "cancelled".
+//
+// Because a checkpoint can be a long way off (or never arrive when a job is
+// hung inside a slow fetch), every cancel escalates to a FORCE cancel: if the
+// run is still "running" FORCE_CANCEL_MS after the request, the row is
+// hard-closed, its slot lease is released and the late-completing zombie job
+// can no longer overwrite the row (its completion writes only apply while the
+// row is still "running").
 import { randomUUID } from "node:crypto";
 import { prisma } from "./db";
 
@@ -21,8 +28,16 @@ const MAX_TEXT = 4000;
 const PROGRESS_LINES = 6;
 const PROGRESS_WRITE_MS = 1500;
 
-const g = globalThis as unknown as { __lidlrJobCancels?: Map<string, { cancelled: boolean }> };
+const g = globalThis as unknown as {
+  __lidlrJobCancels?: Map<string, { cancelled: boolean }>;
+  __lidlrForceCancels?: Map<string, ReturnType<typeof setTimeout>>;
+};
 const cancels: Map<string, { cancelled: boolean }> = (g.__lidlrJobCancels ??= new Map());
+const forceTimers: Map<string, ReturnType<typeof setTimeout>> = (g.__lidlrForceCancels ??= new Map());
+
+// grace period a cancelled job gets to reach its next checkpoint before it is
+// force-closed; healthy jobs stop well inside it
+export const FORCE_CANCEL_MS = 30_000;
 
 export type JobHandle = {
   cancelled: () => boolean;
@@ -53,15 +68,32 @@ function clip(s: string | null | undefined, max = MAX_TEXT): string | null {
 
 // Runs older than JOB_STALE_MS with no completion are from a crashed/replaced
 // process — mark them failed so the locks can be taken again and the UI doesn't
-// show an eternal "running" job.
+// show an eternal "running" job. Runs whose cancel request is older than the
+// force-cancel grace period are hard-closed for the same reason. Either way,
+// slot leases pointing at runs that are no longer "running" are released.
 export async function recoverStaleRuns(): Promise<void> {
+  const cutoff = new Date(Date.now() - JOB_STALE_MS);
+  const cancelCutoff = new Date(Date.now() - FORCE_CANCEL_MS);
   await prisma.jobRun.updateMany({
-    where: { status: "running", startedAt: { lt: new Date(Date.now() - JOB_STALE_MS) } },
+    where: { status: "running", cancelRequestedAt: { lt: cancelCutoff } },
+    data: {
+      status: "cancelled",
+      finishedAt: new Date(),
+      error: `force-cancelled — the job ignored its cancel checkpoint for ${Math.round(FORCE_CANCEL_MS / 1000)}s`,
+    },
+  }).catch(() => null);
+  await prisma.jobRun.updateMany({
+    where: { status: "running", cancelRequestedAt: null, startedAt: { lt: cutoff } },
     data: {
       status: "failed",
       finishedAt: new Date(),
       error: "stale run recovered — the process restarted or the job crashed before finishing",
     },
+  }).catch(() => null);
+  const alive = await prisma.jobRun.findMany({ where: { status: "running" }, select: { id: true } });
+  await prisma.jobLock.updateMany({
+    where: { runId: { not: null, notIn: alive.map((r) => r.id) } },
+    data: { runId: null, takenAt: null },
   }).catch(() => null);
 }
 
@@ -127,14 +159,46 @@ async function acquireJobSlot(runId: string): Promise<(() => Promise<void>) | nu
   return null;
 }
 
-// Marks a running job for cooperative cancellation. Returns false when the
-// run is not in a cancellable state.
+// Hard-closes a still-running row: cancelled + slot lease released. Safe to
+// call repeatedly — it only applies while the row is still "running", so a
+// job that finished (or was already closed) in the meantime is untouched.
+export async function forceCancel(runId: string): Promise<void> {
+  const res = await prisma.jobRun
+    .updateMany({
+      where: { id: runId, status: "running" },
+      data: {
+        status: "cancelled",
+        finishedAt: new Date(),
+        error: `force-cancelled — the job did not reach a cancel checkpoint within ${Math.round(FORCE_CANCEL_MS / 1000)}s; its slot was released`,
+      },
+    })
+    .catch(() => null);
+  if (res && res.count > 0) {
+    await prisma.jobLock.updateMany({ where: { runId }, data: { runId: null, takenAt: null } }).catch(() => null);
+  }
+  cancels.delete(runId);
+}
+
+function scheduleForceCancel(runId: string): void {
+  if (forceTimers.has(runId)) return;
+  const t = setTimeout(() => {
+    forceTimers.delete(runId);
+    void forceCancel(runId);
+  }, FORCE_CANCEL_MS);
+  t.unref?.();
+  forceTimers.set(runId, t);
+}
+
+// Cancels a running job: cooperatively first (the job stops at its next
+// checkpoint), and force-closed after the grace period if it never reaches one.
+// Returns false when the run is not in a cancellable state.
 export async function requestCancel(runId: string): Promise<boolean> {
   const run = await prisma.jobRun.findUnique({ where: { id: runId } }).catch(() => null);
   if (!run || run.status !== "running") return false;
   const entry = cancels.get(runId);
   if (entry) entry.cancelled = true;
   await prisma.jobRun.update({ where: { id: runId }, data: { cancelRequestedAt: new Date() } }).catch(() => null);
+  scheduleForceCancel(runId);
   return true;
 }
 
@@ -176,8 +240,10 @@ export async function startAdminJob(opts: {
       // re-read the row once at completion
       const row = await prisma.jobRun.findUnique({ where: { id: runId }, select: { cancelRequestedAt: true } }).catch(() => null);
       const wasCancelled = entry.cancelled || !!row?.cancelRequestedAt;
-      await prisma.jobRun.update({
-        where: { id: runId },
+      // guarded: only applies while the row is still "running", so a
+      // force-closed zombie cannot resurrect its JobRun row
+      await prisma.jobRun.updateMany({
+        where: { id: runId, status: "running" },
         data: {
           status: wasCancelled ? "cancelled" : "succeeded",
           finishedAt: new Date(),
@@ -187,8 +253,10 @@ export async function startAdminJob(opts: {
     } catch (err) {
       const row = await prisma.jobRun.findUnique({ where: { id: runId }, select: { cancelRequestedAt: true } }).catch(() => null);
       const wasCancelled = entry.cancelled || !!row?.cancelRequestedAt;
-      await prisma.jobRun.update({
-        where: { id: runId },
+      // guarded: only applies while the row is still "running", so a
+      // force-closed zombie cannot resurrect its JobRun row
+      await prisma.jobRun.updateMany({
+        where: { id: runId, status: "running" },
         data: {
           status: wasCancelled ? "cancelled" : "failed",
           finishedAt: new Date(),

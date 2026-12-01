@@ -46,7 +46,7 @@ export async function adminCancelJob(formData: FormData) {
     const id = String(formData.get("runId") || "").trim();
     if (!id) throw new Error("Missing job run id");
     const ok = await requestCancel(id);
-    setFlash(ok ? "Cancel requested — the job stops at its next checkpoint" : "Could not cancel — the job is not running", ok);
+    setFlash(ok ? "Cancel requested — the job stops at its next checkpoint, or is force-stopped after 30 s at the latest" : "Could not cancel — the job is not running", ok);
   } catch (err) {
     setFlash(err instanceof Error ? err.message : String(err), false);
   }
