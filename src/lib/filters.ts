@@ -576,6 +576,27 @@ export async function getFilterableAttributes(categoryIds: number[]) {
   });
 }
 
+// Distinct stored values (with product counts) for text-typed filterable
+// attributes, so the UI can offer canonical dropdowns instead of free-text
+// input. Counts are distinct products per value.
+export async function getTextAttributeOptions(attributeIds: number[]) {
+  const map = new Map<number, { value: string; count: number }[]>();
+  if (!attributeIds.length) return map;
+  const rows = await prisma.productAttribute.groupBy({
+    by: ["attributeId", "valueText"],
+    where: { attributeId: { in: attributeIds }, valueText: { not: null } },
+    _count: { _all: true },
+  });
+  for (const r of rows) {
+    if (!r.valueText) continue;
+    const list = map.get(r.attributeId) ?? [];
+    list.push({ value: r.valueText, count: r._count._all });
+    map.set(r.attributeId, list);
+  }
+  for (const list of map.values()) list.sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  return map;
+}
+
 // Roll sub-brand counts into their parents for display: a parent shows
 // its family total, children show their own counts.
 export function rollUpTree<T extends { id: number; parentId: number | null; count: number }>(rows: T[]): Map<number, number> {

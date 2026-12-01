@@ -5,6 +5,7 @@ import { prisma } from "@/lib/db";
 import { guardAdmin } from "@/lib/admin";
 import { recordAudit } from "@/lib/audit";
 import { seedTaxonomy, slugifyTaxon, linkProductBrands, isAttributeDataType } from "@/lib/taxonomy";
+import { reclassifyBatch } from "@/lib/classify";
 import { backfillListingEur } from "@/lib/eur";
 import { setFlash } from "./flash";
 
@@ -42,11 +43,13 @@ export async function adminLinkBrands() {
     const admin = await guard();
     const res = await linkProductBrands();
     setFlash(
-      `Linked ${res.linked} products to canonical brands.` +
+      `Linked ${res.linked} products to canonical brands` +
+        (res.upgraded ? `, ${res.upgraded} upgraded to a sub-brand detected in the title (e.g. Parkside → Parkside Performance)` : "") +
+        "." +
         (res.unrecognised.length ? ` Unrecognised labels left for review: ${res.unrecognised.slice(0, 8).join(", ")}.` : ""),
       res.unrecognised.length === 0,
     );
-    audit(admin.email, "taxonomy.linkBrands", `linked=${res.linked}`);
+    audit(admin.email, "taxonomy.linkBrands", `linked=${res.linked} upgraded=${res.upgraded}`);
     revalidatePath("/admin");
     revalidatePath("/products");
   } catch (e) {
@@ -132,8 +135,8 @@ export async function adminAssignBrand(formData: FormData) {
     if (!p) throw new Error("Unknown product");
     const brand = brandId ? await prisma.brand.findUnique({ where: { id: brandId } }) : null;
     if (brandId && !brand) throw new Error("Unknown brand");
-    await prisma.product.update({ where: { erpNumber: erp }, data: { brandId: brandId || null } });
-    setFlash(brand ? `${erp} assigned to ${brand.name}.` : `${erp} unassigned from brands.`);
+    await prisma.product.update({ where: { erpNumber: erp }, data: { brandId: brandId || null, brandSource: brandId ? "admin" : null } });
+    setFlash(brand ? `${erp} assigned to ${brand.name} (manual — survives crawler updates).` : `${erp} unassigned from brands.`);
     audit(admin.email, "taxonomy.brand.assign", `${erp} -> ${brand?.slug ?? "none"}`);
     revalidatePath("/admin");
     revalidatePath("/products");
@@ -206,6 +209,64 @@ export async function adminUnassignCategory(formData: FormData) {
     await prisma.productCategory.deleteMany({ where: { erpNumber: erp, categoryId } });
     setFlash(`Category #${categoryId} removed from ${erp}.`);
     audit(admin.email, "taxonomy.category.unassign", `${erp} -/-> ${categoryId}`);
+    revalidatePath("/admin");
+    revalidatePath("/products");
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function adminSaveAttributeValue(formData: FormData) {
+  try {
+    const admin = await guard();
+    const erp = str(formData.get("erp"), 40);
+    const attributeId = Number(formData.get("attributeId") || 0);
+    const raw = str(formData.get("value"), 200);
+    const p = await prisma.product.findUnique({ where: { erpNumber: erp } });
+    if (!p) throw new Error("Unknown product");
+    const def = await prisma.attributeDefinition.findUnique({ where: { id: attributeId } });
+    if (!def) throw new Error("Unknown attribute");
+    const data: { valueText?: string; valueNumber?: number; valueBoolean?: boolean } = {};
+    if (raw === "") {
+      await prisma.productAttribute.deleteMany({ where: { erpNumber: erp, attributeId } });
+      setFlash(`${def.name} cleared for ${erp}.`);
+      audit(admin.email, "taxonomy.attribute.clear", `${erp}:${def.slug}`);
+      revalidatePath("/admin");
+      revalidatePath("/products");
+      return;
+    }
+    if (def.dataType === "number") {
+      const n = Number(raw.replace(",", "."));
+      if (!Number.isFinite(n)) throw new Error(`"${raw}" is not a number`);
+      data.valueNumber = n;
+    } else if (def.dataType === "boolean") {
+      if (!/^(yes|no)$/i.test(raw)) throw new Error('Boolean value must be "yes" or "no"');
+      data.valueBoolean = /^yes$/i.test(raw);
+    } else {
+      data.valueText = raw;
+    }
+    await prisma.productAttribute.upsert({
+      where: { erpNumber_attributeId: { erpNumber: erp, attributeId } },
+      update: { ...data, source: "verified" },
+      create: { erpNumber: erp, attributeId, ...data, source: "verified" },
+    });
+    setFlash(`${def.name} = "${raw}" saved for ${erp} (verified — survives re-classification).`);
+    audit(admin.email, "taxonomy.attribute.correct", `${erp}:${def.slug}=${raw}`);
+    revalidatePath("/admin");
+    revalidatePath("/products");
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function adminReclassify() {
+  try {
+    const admin = await guard();
+    const res = await reclassifyBatch(500);
+    setFlash(
+      `Re-classification batch: ${res.processed} products classified, ${res.needsReview} flagged for review, ${res.remaining} not yet classified. Run again until 0 remaining.`,
+    );
+    audit(admin.email, "taxonomy.reclassify", `processed=${res.processed} review=${res.needsReview}`);
     revalidatePath("/admin");
     revalidatePath("/products");
   } catch (e) {

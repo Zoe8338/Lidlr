@@ -100,6 +100,9 @@ model ProductAttribute {
   valueText    String?
   valueNumber  Float?
   valueBoolean Boolean?
+  // "auto" rows may be overwritten by re-classification; "verified" rows are
+  // manual corrections and survive crawler updates
+  source       String              @default("auto")
   updatedAt    DateTime            @default(now()) @updatedAt
   product      Product             @relation(fields: [erpNumber], references: [erpNumber], onDelete: Cascade)
   attribute    AttributeDefinition @relation(fields: [attributeId], references: [id], onDelete: Cascade)
@@ -126,8 +129,16 @@ model Product {
   // original crawler-provided labels for traceability)
   brandId       Int?
   brand         Brand?         @relation(fields: [brandId], references: [id])
+  // who set the canonical brand: "crawler" (auto-detected, may be re-detected)
+  // or "admin" (manual correction, survives crawler updates)
+  brandSource   String?
   categories    ProductCategory[]
   attributes    ProductAttribute[]
+  // title-based classification state: "auto" | "needs_review" | "verified";
+  // classifiedTitle is the title the current classification was derived from
+  classifiedAt       DateTime?
+  classifiedTitle    String?
+  classificationState String?
   category      String?
   imageUrl      String?
   images        String?

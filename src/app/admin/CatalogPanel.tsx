@@ -13,6 +13,8 @@ import {
   adminSaveCategory,
   adminAssignCategory,
   adminSaveAttribute,
+  adminSaveAttributeValue,
+  adminReclassify,
 } from "./catalogActions";
 
 // Admin "Catalogue" tab: taxonomy management (brands, categories, attributes),
@@ -39,14 +41,18 @@ function Stat({ label, value, hint, warn }: { label: string; value: number | str
 }
 
 export async function CatalogPanel() {
-  const [d, brands, categories, attributes, unknownBrandProducts, uncategorised] = await Promise.all([
+  const [d, brands, categories, attributes, unknownBrandProducts, uncategorised, classStates, needsReview] = await Promise.all([
     getDiagnostics(),
     prisma.brand.findMany({ orderBy: [{ parentId: "asc" }, { name: "asc" }], include: { _count: { select: { products: true } } } }),
     prisma.category.findMany({ orderBy: [{ displayOrder: "asc" }, { name: "asc" }], include: { _count: { select: { products: true } } } }),
     prisma.attributeDefinition.findMany({ orderBy: [{ displayOrder: "asc" }, { name: "asc" }], include: { category: true, _count: { select: { values: true } } } }),
     prisma.product.findMany({ where: { removed: false, brandId: null }, select: { erpNumber: true, brandName: true, brandSlug: true }, take: 10, orderBy: { lastSeen: "desc" } }),
     prisma.product.findMany({ where: { removed: false, categories: { none: {} } }, select: { erpNumber: true, title: true }, take: 10, orderBy: { lastSeen: "desc" } }),
+    prisma.product.groupBy({ by: ["classificationState"], where: { removed: false }, _count: { _all: true } }),
+    prisma.product.findMany({ where: { removed: false, classificationState: "needs_review" }, select: { erpNumber: true, title: true, brandName: true }, take: 10, orderBy: { lastSeen: "desc" } }),
   ]);
+  const classCount = (state: string | null) => classStates.find((s) => s.classificationState === state)?._count._all ?? 0;
+  const classifiedTotal = classStates.reduce((sum, s) => sum + s._count._all, 0);
   const { roots, kids } = brandTree(brands);
   const catRoots = categories.filter((c) => !c.parentId);
   const catKids = new Map<number, typeof categories>();
@@ -268,6 +274,42 @@ export async function CatalogPanel() {
           </div>
         </div>
       ) : null}
+
+      <h2 style={{ fontSize: 17, margin: "18px 0 8px" }}>Title classification</h2>
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))" }}>
+        <Stat label="Classified (auto)" value={classCount("auto")} hint={`${classifiedTotal} of ${d.totalProducts} classified`} />
+        <Stat label="Needs review" value={classCount("needs_review")} hint="conflicting evidence in title" warn={classCount("needs_review") > 0} />
+        <Stat label="Manually verified" value={classCount("verified")} hint="survives re-classification" />
+        <Stat label="Not yet classified" value={d.totalProducts - classifiedTotal} hint="run the batch below" warn={d.totalProducts - classifiedTotal > 0} />
+      </div>
+
+      <div className="toolbar" style={{ marginTop: 10 }}>
+        <form action={adminReclassify}>
+          <button className="button" type="submit">Re-classify (next 500)</button>
+        </form>
+      </div>
+
+      {needsReview.length ? (
+        <div className="card" style={{ padding: 14, marginTop: 12 }}>
+          <div className="title">Review: conflicting classification evidence</div>
+          <div className="meta" style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+            {needsReview.map((p) => (
+              <Link key={p.erpNumber} className="button ghost" href={`/admin?tab=products&q=${p.erpNumber}`} style={{ fontSize: 12, padding: "2px 8px" }}>
+                {p.erpNumber} · {(p.title || p.brandName || "").slice(0, 30)}
+              </Link>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <form action={adminSaveAttributeValue} className="card" style={{ padding: 14, marginTop: 12, maxWidth: 460 }}>
+        <div className="title">Correct a product attribute value</div>
+        <p className="meta">Saved values are marked verified and are never overwritten by re-classification. Leave the value empty to delete the stored value.</p>
+        <label className="field"><span>ERP number</span><input name="erp" required maxLength={40} /></label>
+        <label className="field"><span>Attribute</span><select name="attributeId" required>{attributes.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.dataType}{a.unit ? `, ${a.unit}` : ""})</option>)}</select></label>
+        <label className="field"><span>Value</span><input name="value" maxLength={100} placeholder="e.g. 20 (number), Brushless (text), yes/no (boolean)" /></label>
+        <button className="button" type="submit">Save verified value</button>
+      </form>
 
       <h2 style={{ fontSize: 17, margin: "18px 0 8px" }}>Technical attributes</h2>
       <div className="table-scroll">

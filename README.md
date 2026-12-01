@@ -466,6 +466,22 @@ feature, an admin should (once):
 Products whose crawler brand label is unknown land in the review queues on the
 same tab and keep their original label until an admin classifies them.
 
+## Title-based classification
+
+`src/lib/classify.ts` derives brand/sub-brand, product type, category, power
+source (battery / mains / petrol / diesel / pneumatic / manual / unknown) and
+typed technical attributes (voltage, power W, battery capacity, torque, RPM,
+disc/cutting diameter, battery platform, motor type) from product titles in
+EN/DE/FR/ES/IT/PT/NL — word-boundary, longest-phrase matching on normalised
+text; the original title is never modified and nothing is fabricated when
+evidence is missing. It runs automatically in the crawler for new products and
+changed titles; **Seed taxonomy** also creates the seeded attribute
+definitions, and **Re-classify (next 500)** on the Taxonomy tab backfills
+existing products in batches. Attribute values an admin saves via
+"Correct a product attribute value" are marked `verified` and are never
+overwritten by re-classification; conflicting evidence (e.g. battery + mains
+words in one title) puts the product in the needs-review queue.
+
 ## Automated tests
 
 `npm test` resets a dedicated SQLite test database, seeds fixtures with

@@ -7,6 +7,7 @@ import {
   getFacets,
   rollUpTree,
   getFilterableAttributes,
+  getTextAttributeOptions,
   AVAILABILITY_LABELS,
   PAGE_SIZES,
   type RawParams,
@@ -69,6 +70,9 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
   const filters = await resolveFilterSlugs(parseFilters(merged));
   const [result, facets] = await Promise.all([runProductQuery(filters), getFacets(filters)]);
   const attributes = await getFilterableAttributes(filters.categoryIdsResolved ?? []);
+  const textAttrOptions = await getTextAttributeOptions(
+    attributes.filter((a) => a.dataType === "text").map((a) => a.id),
+  );
 
   const brandById = new Map(facets.brands.map((b) => [b.id, b]));
   const brandCounts = rollUpTree(facets.brands);
@@ -281,6 +285,15 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
                   <option value="">Any</option>
                   <option value="yes">Yes</option>
                   <option value="no">No</option>
+                </select>
+              ) : (textAttrOptions.get(a.id)?.length ?? 0) > 0 ? (
+                <select name={`aval-${a.id}`} defaultValue={attrValue(a.id, "val")} aria-label={a.name}>
+                  <option value="">Any</option>
+                  {textAttrOptions.get(a.id)!.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.value} ({o.count})
+                    </option>
+                  ))}
                 </select>
               ) : (
                 <input type="text" name={`aval-${a.id}`} defaultValue={attrValue(a.id, "val")} placeholder="comma-separated values" aria-label={a.name} />

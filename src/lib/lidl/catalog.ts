@@ -92,6 +92,52 @@ export const SUB_LINES: Record<string, string[]> = {
   cien: ["Cien", "Cien Men"],
 };
 
+const KNOWN_BRAND_SLUGS = new Set(
+  [
+    ...BRANDS.map((b) => b.slug),
+    ...Object.values(SUB_LINES).flatMap((labels) => labels.map((l) => subLineSlug(l))),
+  ].filter((s): s is string => Boolean(s)),
+);
+
+// canonical slug for a sub-line label ("Cien Men" → cien-men; slugifyBrand
+// would collapse it to the family base)
+function subLineSlug(label: string): string {
+  return label.toLowerCase().trim().replace(/\s+/g, "-");
+}
+
+// canonical slug for a sub-line mentioned in free text ("Cien Men deo" →
+// cien-men); falls back to a whole-string slugify only when it names a known
+// tracked brand, so titles can never invent one
+function knownSlugFromText(text: string | null | undefined): string | undefined {
+  if (!text) return undefined;
+  const upper = text.toUpperCase();
+  for (const [label, re] of Object.entries(SUB_LINE_PATTERNS)) {
+    if (re.test(upper)) return subLineSlug(label);
+  }
+  const s = slugifyBrand(text);
+  return s && KNOWN_BRAND_SLUGS.has(s) ? s : undefined;
+}
+
+// Detect the canonical brand slug from the crawler's brand label AND the
+// title: a title like "PARKSIDE PERFORMANCE PXC 20V" identifies the sub-brand
+// even when the API's brandName is just "PARKSIDE" (or missing). The result
+// is the most specific detection within one brand family — never a downgrade
+// (PARKSIDE PERFORMANCE stays Performance even if the title only says
+// Parkside), and unknown free text never fabricates a brand (falls back to
+// the brand-label slug or undefined for the review queue).
+export function detectBrandSlug(brandName: string | null | undefined, title: string | null | undefined): string | undefined {
+  const fromBrand = slugifyBrand(brandName);
+  // only trust title detections that name a known tracked brand or sub-line
+  const fromTitle = knownSlugFromText(title);
+  if (!fromBrand) return fromTitle;
+  if (!fromTitle || fromTitle === fromBrand) return fromBrand;
+  if (fromTitle.split("-")[0] === fromBrand.split("-")[0]) {
+    // same family: prefer the more specific slug (Parkside < Parkside Performance)
+    return fromTitle.split("-").length > fromBrand.split("-").length ? fromTitle : fromBrand;
+  }
+  return fromBrand;
+}
+
 // Sponsored results inside the Lidl search API bring unrelated products
 // (e.g. food brands in a Cien query) — a crawled item belongs to a tracked
 // own-brand only when its brand name or title actually mentions the family.

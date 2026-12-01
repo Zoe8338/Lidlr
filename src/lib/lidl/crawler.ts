@@ -1,8 +1,9 @@
 import { PrismaClient } from "@prisma/client";
-import { BRANDS, COUNTRIES, inFamily, slugifyBrand, type CountryConfig } from "./catalog.ts";
+import { BRANDS, COUNTRIES, inFamily, detectBrandSlug, type CountryConfig } from "./catalog.ts";
 import { enabledCountries } from "../countries.ts";
 import { brandItems, type LidlItem } from "./client.ts";
 import { getFxRates, type FxRates } from "../fx.ts";
+import { classifyProduct } from "../classify.ts";
 
 const prisma = new PrismaClient();
 
@@ -88,11 +89,14 @@ async function brandIdFor(slug: string | undefined): Promise<number | null> {
 }
 
 async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: boolean; priceChanged: boolean }> {
-  const brandSlug = slugifyBrand(item.brandName);
+  const brandSlug = detectBrandSlug(item.brandName, item.title);
   const now = new Date();
   const brandId = await brandIdFor(brandSlug);
 
-  const existingProduct = await prisma.product.findUnique({ where: { erpNumber: item.erpNumber }, select: { titleEn: true } });
+  const existingProduct = await prisma.product.findUnique({
+    where: { erpNumber: item.erpNumber },
+    select: { titleEn: true, brandSource: true },
+  });
   const productData = {
     title: item.title,
     brandName: item.brandName,
@@ -107,11 +111,17 @@ async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: b
 
   await prisma.product.upsert({
     where: { erpNumber: item.erpNumber },
-    update: { ...productData, ...(titleEn ? { titleEn } : {}), ...(brandId ? { brandId } : {}), ...(item.ians?.length ? { ians: JSON.stringify(item.ians) } : {}) },
+    update: {
+      ...productData,
+      ...(titleEn ? { titleEn } : {}),
+      // admin-corrected brands survive crawler updates
+      ...(brandId && existingProduct?.brandSource !== "admin" ? { brandId, brandSource: "crawler" } : {}),
+      ...(item.ians?.length ? { ians: JSON.stringify(item.ians) } : {}),
+    },
     create: {
       erpNumber: item.erpNumber,
       ...productData,
-      ...(brandId ? { brandId } : {}),
+      ...(brandId ? { brandId, brandSource: "crawler" } : {}),
       ...(item.ians?.length ? { ians: JSON.stringify(item.ians) } : {}),
       category: item.category,
       imageUrl: item.imageUrl,
@@ -119,6 +129,15 @@ async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: b
       ...(titleEn ? { titleEn } : {}),
     },
   });
+
+  // title-based classification (brand-independent attributes: power source,
+  // voltage, battery platform, ...). Skips unchanged titles internally;
+  // failures must never prevent the import.
+  try {
+    await classifyProduct(item.erpNumber, item.title, item.brandName);
+  } catch (e) {
+    console.error(`classification failed for ${item.erpNumber}:`, e instanceof Error ? e.message : e);
+  }
 
   const price = item.price ?? null;
   const existing = await prisma.listing.findUnique({
