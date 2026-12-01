@@ -99,6 +99,16 @@ const KNOWN_BRAND_SLUGS = new Set(
   ].filter((s): s is string => Boolean(s)),
 );
 
+// Virtual base sub-lines: plain-family products are shown (and filterable) as
+// a child row under their parent brand, while the parent row keeps the
+// rolled-up total. Selecting the base slug filters to the parent brand WITHOUT
+// its sub-brands — the products themselves stay on the parent row, so no data
+// migration or crawler change is involved. Extend the list to give other
+// families (e.g. Esmara) the same base row.
+export const BASE_SUB_LINES: { family: string; slug: string; label: string }[] = [
+  { family: "parkside", slug: "parkside-green", label: "Parkside (Green)" },
+];
+
 // canonical slug for a sub-line label ("Cien Men" → cien-men; slugifyBrand
 // would collapse it to the family base)
 function subLineSlug(label: string): string {

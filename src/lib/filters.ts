@@ -1,6 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "./db.ts";
-import { COUNTRIES } from "./lidl/catalog.ts";
+import { COUNTRIES, BASE_SUB_LINES } from "./lidl/catalog.ts";
 import { brandScope, categoryScope } from "./taxonomy.ts";
 import { variantsFor, tokenize, parsePriceOp } from "./search.ts";
 
@@ -43,6 +43,10 @@ export type ProductFilters = {
   // filled in by resolveFilterSlugs()
   brandIdsResolved?: number[];
   categoryIdsResolved?: number[];
+  // parent slugs of selected virtual base sub-lines (e.g. parkside-green):
+  // added to the brandSlug fallback so unlinked products still match, while
+  // brandIdsResolved deliberately stays unexpanded for them
+  brandBaseSlugs?: string[];
 };
 
 export const DEFAULT_PAGE_SIZE = 24;
@@ -165,19 +169,35 @@ function legacySort(col: string | undefined, dir: string | undefined): SortKey {
 }
 
 // Resolve brand/category slugs into canonical ids, expanding each selected
-// parent to include its descendants. Unknown slugs are ignored.
+// parent to include its descendants — except virtual base sub-lines
+// (BASE_SUB_LINES), which resolve to the parent brand only, so "Parkside
+// (Green)" returns plain Parkside products without Parkside Performance.
+// Unknown slugs are ignored.
 export async function resolveFilterSlugs(f: ProductFilters): Promise<ProductFilters> {
   const brandIds: number[] = [];
   const categoryIds: number[] = [];
+  const brandBaseSlugs: string[] = [];
   if (f.brandSlugs.length) {
-    const rows = await prisma.brand.findMany({ where: { slug: { in: f.brandSlugs } }, select: { id: true } });
+    const rows = await prisma.brand.findMany({ where: { slug: { in: f.brandSlugs } }, select: { id: true, slug: true } });
     if (rows.length) brandIds.push(...(await brandScope(rows.map((r) => r.id))));
+    const found = new Set(rows.map((r) => r.slug));
+    for (const slug of f.brandSlugs) {
+      if (found.has(slug)) continue;
+      const base = BASE_SUB_LINES.find((b) => b.slug === slug);
+      if (!base) continue;
+      const parent = rows.find((r) => r.slug === base.family) ??
+        (await prisma.brand.findUnique({ where: { slug: base.family }, select: { id: true, slug: true } }));
+      if (parent) {
+        brandIds.push(parent.id);
+        brandBaseSlugs.push(parent.slug);
+      }
+    }
   }
   if (f.categorySlugs.length) {
     const rows = await prisma.category.findMany({ where: { slug: { in: f.categorySlugs }, isActive: true }, select: { id: true } });
     if (rows.length) categoryIds.push(...(await categoryScope(rows.map((r) => r.id))));
   }
-  return { ...f, brandIdsResolved: brandIds, categoryIdsResolved: categoryIds };
+  return { ...f, brandIdsResolved: [...new Set(brandIds)], categoryIdsResolved: categoryIds, brandBaseSlugs };
 }
 
 // ---------- where builders ----------
@@ -266,9 +286,10 @@ export async function buildProductWhere(f: ProductFilters, opts: BuildOptions = 
 
   if (opts.exclude !== "brand" && (f.brandIdsResolved?.length || f.brandSlugs.length)) {
     const ids = f.brandIdsResolved ?? [];
+    const slugs = [...f.brandSlugs, ...(f.brandBaseSlugs ?? [])];
     const or: Prisma.ProductWhereInput[] = [];
     if (ids.length) or.push({ brandId: { in: ids } });
-    if (f.brandSlugs.length) or.push({ brandSlug: { in: f.brandSlugs } });
+    if (slugs.length) or.push({ brandSlug: { in: slugs } });
     if (or.length === 1) and.push(or[0]);
     else and.push({ OR: or });
   }
@@ -542,14 +563,43 @@ export async function getFacets(f: ProductFilters): Promise<Facets> {
     else unclassified.push({ slug: g.brandSlug, count: g._count._all });
   }
 
+  // rolled-up counts (own + descendants) decide visibility: a parent with no
+  // direct products but populated sub-brands must stay in the facet list
+  const brandChildren = new Map<number, number[]>();
+  for (const b of allBrands) if (b.parentId != null) brandChildren.set(b.parentId, [...(brandChildren.get(b.parentId) ?? []), b.id]);
+  const brandRolled = (id: number): number => {
+    let sum = countById.get(id) ?? 0;
+    for (const c of brandChildren.get(id) ?? []) sum += brandRolled(c);
+    return sum;
+  };
+
   const brands = allBrands
     .map((b) => ({ ...b, count: countById.get(b.id) ?? 0 }))
-    .filter((b) => b.count > 0 || f.brandSlugs.includes(b.slug));
+    .filter((b) => brandRolled(b.id) > 0 || f.brandSlugs.includes(b.slug));
+
+  // virtual base sub-lines (e.g. Parkside (Green)): a child row holding the
+  // parent brand's own products; id stays negative so rollUpTree() never adds
+  // it back into the parent's total
+  for (const base of BASE_SUB_LINES) {
+    const parentId = slugToId.get(base.family);
+    if (!parentId) continue;
+    const direct = countById.get(parentId) ?? 0;
+    if (direct > 0 || f.brandSlugs.includes(base.slug)) {
+      brands.push({ id: -parentId, slug: base.slug, name: base.label, parentId, count: direct });
+    }
+  }
 
   const catCount = new Map(catRows.map((c) => [c.categoryId, c._count._all]));
+  const catChildren = new Map<number, number[]>();
+  for (const c of allCats) if (c.parentId != null) catChildren.set(c.parentId, [...(catChildren.get(c.parentId) ?? []), c.id]);
+  const catRolled = (id: number): number => {
+    let sum = catCount.get(id) ?? 0;
+    for (const ch of catChildren.get(id) ?? []) sum += catRolled(ch);
+    return sum;
+  };
   const categories = allCats
     .map((c) => ({ ...c, count: catCount.get(c.id) ?? 0 }))
-    .filter((c) => c.count > 0 || f.categorySlugs.includes(c.slug));
+    .filter((c) => catRolled(c.id) > 0 || f.categorySlugs.includes(c.slug));
 
   return {
     total: 0,
@@ -610,7 +660,10 @@ export function rollUpTree<T extends { id: number; parentId: number | null; coun
     if (visiting.has(r.id)) return r.count;
     visiting.add(r.id);
     let sum = r.count;
-    for (const child of rows.filter((x) => x.parentId === r.id)) sum += totalFor(child);
+    // virtual rows (id <= 0, e.g. the "Parkside (Green)" base sub-line) are
+    // displayed as children but hold the parent's own products — never add
+    // them back into the parent's rolled-up total
+    for (const child of rows.filter((x) => x.parentId === r.id && x.id > 0)) sum += totalFor(child);
     visiting.delete(r.id);
     memo.set(r.id, sum);
     return sum;

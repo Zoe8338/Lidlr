@@ -294,3 +294,37 @@ describe("facets", () => {
     assert.equal(facets.priceMax, 150);
   });
 });
+
+describe("virtual base sub-line (Parkside Green)", () => {
+  it("brand=parkside-green returns plain Parkside products only", async () => {
+    const r = await erps({ brand: "parkside-green" });
+    assert.deepEqual(r, { total: 3, erps: ["B1", "D1", "F1"] });
+  });
+
+  it("brand=parkside still includes Parkside Performance", async () => {
+    const r = await erps({ brand: "parkside" });
+    assert.deepEqual(r.erps, ["A1", "B1", "D1", "F1"]);
+  });
+
+  it("base-only + sub-brand selections combine without duplicates", async () => {
+    const r = await erps({ brand: "parkside-green,parkside-performance" });
+    assert.deepEqual(r.erps, ["A1", "B1", "D1", "F1"]);
+  });
+
+  it("base-only scope combines with country and price on the same listing", async () => {
+    const r = await erps({ brand: "parkside-green", country: "PT" });
+    assert.deepEqual(r.erps, ["F1"], "A1 is Performance and must not match the base-only scope");
+  });
+
+  it("facet shows the virtual base row under its parent without double counting", async () => {
+    const facets = await getFacets(await F({}));
+    const parent = facets.brands.find((b) => b.slug === "parkside");
+    const green = facets.brands.find((b) => b.slug === "parkside-green");
+    assert.ok(parent && green, "both parent and base row must be listed");
+    assert.equal(green!.parentId, parent!.id);
+    assert.equal(green!.name, "Parkside (Green)");
+    assert.equal(green!.count, 3, "parent's own (base) products");
+    const counts = rollUpTree(facets.brands);
+    assert.equal(counts.get(parent!.id), 4, "rolled-up total must not double-count the base row");
+  });
+});
