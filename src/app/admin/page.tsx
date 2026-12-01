@@ -1433,7 +1433,7 @@ async function System() {
     ["Max PDF size (uploads/links)", `${process.env.LEAFLET_MAX_PDF_MB || 60} MB`],
     ["Translation target language", process.env.TRANSLATE_TARGET || "en"],
     ["Auto-translate enabled", process.env.AUTO_TRANSLATE === "1" ? "yes" : "no"],
-    ["Translation sidecar", process.env.ARGOS_URL ? "configured" : "not configured"],
+    ["Translation sidecar", process.env.LIBRETRANSLATE_URL ? "configured" : "not configured"],
     ["Email provider", process.env.SMTP_HOST ? "SMTP" : process.env.RESEND_API_KEY ? "Resend" : "not configured"],
     ["Scheduler", process.env.SCHEDULER_DISABLED === "1" ? "disabled" : "enabled"],
     ["Data directory", dataDirPath],

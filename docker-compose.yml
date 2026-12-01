@@ -7,7 +7,7 @@ services:
     container_name: lidlr
     restart: unless-stopped
     depends_on:
-      - argos
+      - libretranslate
     ports:
       - "3000:3000"
     volumes:
@@ -18,12 +18,13 @@ services:
       # Set to "1" to disable the scheduler and drive crawls yourself.
       SCHEDULER_DISABLED: ""
       # Auto-translate titles + descriptions (default target English).
-      # One engine only: the bundled Argos Translate sidecar below — fully
+      # One engine only: the bundled LibreTranslate sidecar below — fully
       # local, no API keys, no rate limits. Set AUTO_TRANSLATE empty to
       # disable translation entirely.
       AUTO_TRANSLATE: "${AUTO_TRANSLATE:-1}"
       TRANSLATE_TARGET: "${TRANSLATE_TARGET:-en}"
-      ARGOS_URL: "${ARGOS_URL-http://argos:5000}"
+      LIBRETRANSLATE_URL: "${LIBRETRANSLATE_URL-http://libretranslate:5000}"
+      LIBRETRANSLATE_API_KEY: "${LIBRETRANSLATE_API_KEY:-}"
       # 24 h double-check pass: re-translates a rotating batch through the
       # provider chain and fixes stored values that don't match.
       RECONCILE_LIMIT: "${RECONCILE_LIMIT:-}"
@@ -57,27 +58,34 @@ services:
       ADMIN_EMAILS: "${ADMIN_EMAILS:-}"
 
 
-  # The only translation engine — Argos Translate self-hosted, all on your
+  # The only translation engine — LibreTranslate self-hosted, all on your
   # own box, no external requests, no API keys. First start downloads the
   # language models (~5 min, ~2 GB disk); they persist in the lt-models
-  # volume (previously used by LibreTranslate — the on-disk layout is the
-  # same, so already-downloaded models are reused as-is).
-  argos:
-    build:
-      context: .
-      dockerfile: docker/argos.Dockerfile
+  # volume.
+  libretranslate:
+    image: libretranslate/libretranslate:latest
     container_name: lidlr-translate
     restart: unless-stopped
-    # HOME=/data (the volume) so downloaded Argos packages persist; the
-    # container's non-root filesystem wouldn't. Run as root: a freshly
-    # created named volume can't be chowned by a non-root user.
+    # the image's non-root user can't chown a freshly created named volume
+    # (PermissionError on .../argos-translate/packages) — run as root; the
+    # service has no published ports, so it stays internal to the compose net
     user: "0:0"
     environment:
-      # languages en<->X pre-installed at boot; others download on demand.
-      # Trim to fewer languages to cut RAM/disk (e.g. add hr,sl,el,lt,lv,et).
-      ARGOS_LANGS: "${ARGOS_LANGS:-en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da}"
+      LT_DISABLE_WEB_UI: "true"
+      LT_UPDATE_MODELS: "false"
+      # CPU budget (defaults suit an 8-core host): WEB_WORKERS gunicorn
+      # processes x LT_THREADS CTranslate2 threads each. Keep the product
+      # near the host's physical core count — more oversubscribes and
+      # everything gets slower. 4 workers x 2 threads = 8.
+      WEB_WORKERS: "${LIBRETRANSLATE_WORKERS:-4}"
+      LT_THREADS: "${LIBRETRANSLATE_THREADS:-2}"
+      # limit loaded models (RAM); extend via LIBRETRANSLATE_LANGS in .env,
+      # e.g. add hr,sl,el,lt,lv,et if you track those shops heavily
+      LT_LOAD_ONLY: "${LIBRETRANSLATE_LANGS:-en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da}"
+      # accept batches well above the client's 10-item batches without 400s
+      LT_BATCH_LIMIT: "${LIBRETRANSLATE_BATCH_LIMIT:-50}"
     volumes:
-      - lt-models:/data
+      - lt-models:/home/libretranslate/.local/share/argos-translate
 
 volumes:
   lidlr-data:

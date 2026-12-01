@@ -1,7 +1,7 @@
-// Translation via the bundled, fully self-hosted Argos Translate sidecar
-// (docker/argos.Dockerfile): no external requests, no rate limits, no API
-// keys. Argos runs OpenNMT neural models locally; language packages for the
-// configured languages auto-install in the sidecar.
+// Translation via the bundled, fully self-hosted LibreTranslate sidecar
+// (docker-compose "libretranslate" service): no external requests, no rate
+// limits, no API keys. Models auto-download on first start and persist in
+// the lt-models volume.
 //
 // Failures degrade silently: originals are kept and retried by later passes,
 // and the 24 h reconcile double-check re-verifies stored values.
@@ -13,10 +13,11 @@ const CACHE = new Map<string, string | null>();
 const BATCH = 10;
 let lastWarn = 0;
 
-const ARGOS_URL = process.env.ARGOS_URL?.trim().replace(/\/$/, "");
+const LIBRE_URL = process.env.LIBRETRANSLATE_URL?.trim().replace(/\/$/, "");
+const LIBRE_KEY = process.env.LIBRETRANSLATE_API_KEY?.trim() || undefined;
 
 export function translationEnabled() {
-  return process.env.AUTO_TRANSLATE === "1" && Boolean(ARGOS_URL);
+  return process.env.AUTO_TRANSLATE === "1" && Boolean(LIBRE_URL);
 }
 
 function warnOnce(msg: string) {
@@ -27,31 +28,43 @@ function warnOnce(msg: string) {
   }
 }
 
-async function argosOnce(q: string[] | string): Promise<string[] | string> {
-  const r = await fetch(`${ARGOS_URL}/translate`, {
+// LibreTranslate /translate: { q: string | string[], source, target, format: "text" }
+// -> { translatedText: string | string[] }
+function parseLibre(j: unknown, perLine: number): string[] | null {
+  const t = (j as { translatedText?: unknown } | null)?.translatedText;
+  if (Array.isArray(t) && t.length === perLine && t.every((x) => typeof x === "string")) {
+    return (t as string[]).map((s) => s.trim());
+  }
+  if (typeof t === "string") {
+    const parts = t.split("\n").map((s) => s.trim()).filter(Boolean);
+    return parts.length === perLine ? parts : null;
+  }
+  return null;
+}
+
+async function libreOnce(q: string[]): Promise<string[]> {
+  const r = await fetch(`${LIBRE_URL}/translate`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ q, source: "auto", target: TARGET, format: "text" }),
-    signal: AbortSignal.timeout(120000),
+    body: JSON.stringify({
+      q,
+      source: "auto",
+      target: TARGET,
+      format: "text",
+      ...(LIBRE_KEY ? { api_key: LIBRE_KEY } : {}),
+    }),
+    signal: AbortSignal.timeout(60000),
   });
   if (r.status === 429 || r.status >= 500) throw Object.assign(new Error(`http:${r.status}`), { rate: true });
   if (!r.ok) throw Object.assign(new Error(`http:${r.status}`), { rate: false });
-  const j = (await r.json()) as { translatedText?: unknown };
-  const t = j?.translatedText;
-  const isList = Array.isArray(q);
-  if (isList) {
-    if (Array.isArray(t) && t.length === q.length && t.every((x) => typeof x === "string")) {
-      return (t as string[]).map((s) => s.trim());
-    }
-    throw Object.assign(new Error("shape"), { rate: false });
-  }
-  if (typeof t === "string" && t.trim()) return t.trim();
+  const out = parseLibre(await r.json(), q.length);
+  if (out) return out;
   throw Object.assign(new Error("shape"), { rate: false });
 }
 
 const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
-let pace = 400;
+let pace = 800;
 const WAITS = [5000, 15000, 60000, 300000];
 
 // circuit breaker: if the sidecar is down/starting up (model downloads take a
@@ -63,12 +76,12 @@ const BREAKER_TRIP = 10;
 const BREAKER_COOLDOWN_MS = 10 * 60 * 1000;
 
 async function withRetries(
-  q: string[] | string,
+  q: string[],
   keepOriginal: string,
-): Promise<string[] | string | null> {
-  if (!ARGOS_URL) {
+): Promise<string[] | null> {
+  if (!LIBRE_URL) {
     warnOnce(
-      `no translation sidecar — set ARGOS_URL (docker-compose bundles and starts one automatically). ${keepOriginal}`,
+      `no translation sidecar \u2014 set LIBRETRANSLATE_URL (docker-compose bundles and starts one automatically). ${keepOriginal}`,
     );
     return null;
   }
@@ -76,8 +89,8 @@ async function withRetries(
   let shapeFails = 0;
   for (let attempt = 0; attempt < WAITS.length; attempt++) {
     try {
-      const out = await argosOnce(q);
-      pace = Math.max(400, Math.floor(pace / 2));
+      const out = await libreOnce(q);
+      pace = Math.max(800, Math.floor(pace / 2));
       consecutiveFails = 0;
       return out;
     } catch (e: unknown) {
@@ -89,14 +102,14 @@ async function withRetries(
       if (!rate) {
         if (e instanceof Error && e.message === "shape") {
           if (++shapeFails >= 2) {
-            warnOnce(`unexpected response shape — ${keepOriginal}`);
+            warnOnce(`unexpected response shape \u2014 ${keepOriginal}`);
             return null;
           }
           await sleep(2000);
           continue;
         }
         if (attempt >= 1) {
-          warnOnce(`translation request failed (${e instanceof Error ? e.message : e}) — ${keepOriginal}`);
+          warnOnce(`translation request failed (${e instanceof Error ? e.message : e}) \u2014 ${keepOriginal}`);
           return null;
         }
         await sleep(5000);
@@ -106,16 +119,16 @@ async function withRetries(
       if (consecutiveFails >= BREAKER_TRIP) {
         suspendedUntil = Date.now() + BREAKER_COOLDOWN_MS;
         warnOnce(
-          `translation sidecar unavailable — suspending for 10 min; originals are kept and retried later.`,
+          `translation sidecar unavailable \u2014 suspending for 10 min; originals are kept and retried later.`,
         );
         return null;
       }
       const wait = WAITS[Math.min(attempt, WAITS.length - 1)];
-      console.warn(`[translate] sidecar busy (attempt ${attempt + 1}) — retrying in ${Math.round(wait / 1000)}s.`);
+      console.warn(`[translate] sidecar busy (attempt ${attempt + 1}) \u2014 retrying in ${Math.round(wait / 1000)}s.`);
       await sleep(wait);
     }
   }
-  warnOnce(`sidecar still unavailable after backoff — ${keepOriginal}`);
+  warnOnce(`sidecar still unavailable after backoff \u2014 ${keepOriginal}`);
   return null;
 }
 
@@ -170,6 +183,6 @@ export async function translateText(text: string): Promise<string | null> {
   if (!translationEnabled()) return null;
   const t = text.trim();
   if (!t) return null;
-  const out = await withRetries(t.slice(0, 4000), "keeping the original text.");
-  return typeof out === "string" && out ? out : null;
+  const out = await withRetries([t.slice(0, 4000)], "keeping the original text.");
+  return out?.[0] ?? null;
 }

@@ -124,9 +124,9 @@ async function storageCheck(): Promise<HealthCheck> {
 
 async function translateCheck(): Promise<HealthCheck> {
   if (!translationEnabled()) {
-    return { key: "translate", label: "Translation sidecar", state: "unknown", detail: "not configured (set AUTO_TRANSLATE=1 and ARGOS_URL)" };
+    return { key: "translate", label: "Translation sidecar", state: "unknown", detail: "not configured (set AUTO_TRANSLATE=1 and LIBRETRANSLATE_URL)" };
   }
-  const base = (process.env.ARGOS_URL || "").trim().replace(/\/$/, "");
+  const base = (process.env.LIBRETRANSLATE_URL || "").trim().replace(/\/$/, "");
   let lastErr: unknown = null;
   // Docker's embedded DNS answers EAI_AGAIN for a few seconds after a
   // compose up — retry once so a container that is merely still settling

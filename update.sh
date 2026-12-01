@@ -5,7 +5,7 @@
 # containers, and prunes the old image. Data (SQLite DB, session secret,
 # translation models) persists in the lidlr-data / lt-models volumes.
 # --remove-orphans also tears down containers of services that were removed
-# from docker-compose.yml (e.g. the old LibreTranslate sidecar).
+# from docker-compose.yml (e.g. the old Argos Translate sidecar).
 set -e
 cd "$(dirname "$0")"
 

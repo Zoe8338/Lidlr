@@ -47,7 +47,7 @@ export async function adminRetranslateProduct(formData: FormData) {
   const p = await prisma.product.findUnique({ where: { erpNumber: erp } });
   if (!p) throw new Error("Unknown product");
   if (!translationEnabled()) {
-    setFlash("Translation is disabled (set AUTO_TRANSLATE=1 and/or ARGOS_URL).", false);
+    setFlash("Translation is disabled (set AUTO_TRANSLATE=1 and/or LIBRETRANSLATE_URL).", false);
     revalidatePath("/admin");
     return;
   }
