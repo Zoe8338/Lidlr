@@ -619,6 +619,9 @@ snapshots them into an **archive**:
 - With `ARCHIVE_LEAFLET_PDF=1` (default) it also **downloads the PDF into `data/leaflets/<CC>/`** (sha256-deduped,
   so unchanged or regional-duplicate files are stored once). PDFs are served from your server at
   `/api/leaflets/<id>/pdf`, so archived flyers remain readable after Lidl deletes them from their site.
+  They open in `/view/pdf`, which **renders PDFs itself with pdf.js** (`pdfjs-dist`, lazy-loaded only
+  on that page; the worker is served from `/api/pdf-worker`) — so leaflets and manuals also display
+  on mobile browsers and installed-PWA webviews, which have no inline PDF viewer of their own.
 - **Everything on offer is archived**: `LEAFLET_MAX_PER_COUNTRY` defaults to 0 (no cap), and leaflets
   that merely share a name (e.g. five distinct "Folheto Especial" seasonal editions) are all kept —
   dedup is by flyer ID, not name. Set a positive number only if you genuinely want a cap. Seasonal

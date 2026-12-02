@@ -253,8 +253,46 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
   box-shadow: var(--shadow-1);
 }
 .pdf-frame .notice { margin: 16px; }
-.pdf-mobile-card { margin: 0 0 16px; padding: 16px; display: flex; flex-direction: column; align-items: flex-start; }
-.pdf-mobile-card .media-pdf { width: 100%; }
+/* pdf.js canvas viewer (works on mobile browsers + installed PWA) */
+.pdfjs-wrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.pdfjs-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.pdfjs-pages {
+  color: var(--muted);
+  font-size: 13px;
+  min-width: 9ch;
+  text-align: center;
+}
+.pdfjs-zoom { display: flex; gap: 6px; margin-left: auto; }
+.pdfjs-scroll {
+  flex: 1;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+  padding: 10px;
+  min-height: 70vh;
+}
+.pdfjs-canvas {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.15);
+}
 
 /* ---- Dark theme ---- */
 [data-theme="dark"] {
