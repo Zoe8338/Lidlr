@@ -1,0 +1,127 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  ArchiveUrlError,
+  archiveRelPath,
+  contentSha256,
+  extractPageTitle,
+  hostAllowed,
+  isMeaningfulCapture,
+  isSafeArchiveRelPath,
+  safeErp,
+  sanitizeArchivedHtml,
+  validateArchiveUrl,
+} from "../src/lib/archiveSanitize.ts";
+
+test("validateArchiveUrl accepts Lidl storefront URLs", () => {
+  const u = validateArchiveUrl("https://www.lidl.de/p/parkside-akku-rasentrimmer/p100251345");
+  assert.equal(u.hostname, "www.lidl.de");
+  assert.equal(validateArchiveUrl("https://lidl.pt/p/x/p1001").hostname, "lidl.pt");
+  assert.equal(validateArchiveUrl("https://www.lidl.com.mt/p/x").hostname, "www.lidl.com.mt");
+});
+
+test("validateArchiveUrl rejects invalid and unauthorized URLs", () => {
+  for (const bad of [
+    "not a url",
+    "http://www.lidl.de/p/x",
+    "ftp://www.lidl.de/p/x",
+    "https://www.lidl.de:8443/p/x",
+    "https://user:pass@www.lidl.de/p/x",
+    "https://evil.com/p/x",
+    "https://www.lidl.de.evil.com/p/x",
+    "https://lidl.de@evil.com/p/x",
+    "https://localhost/p/x",
+  ]) {
+    assert.throws(() => validateArchiveUrl(bad), ArchiveUrlError, bad);
+  }
+});
+
+test("hostAllowed matches suffixes exactly, not look-alikes", () => {
+  assert.equal(hostAllowed("www.lidl.de"), true);
+  assert.equal(hostAllowed("lidl.co.uk"), true);
+  assert.equal(hostAllowed("lidl.de.evil.com"), false);
+  assert.equal(hostAllowed("notlidl.de"), false);
+});
+
+test("sanitizeArchivedHtml removes scripts, frames, forms and handlers", () => {
+  const html = `<!doctype html><html><head><title>Nu</title>
+    <base href="https://www.lidl.de/">
+    <meta http-equiv="refresh" content="0;url=https://evil.example/">
+    <script>alert(1)</script><script src="https://cdn.evil.example/x.js"></script>
+    </head><body onload="pwn()" onclick='x()'>
+    <iframe src="https://evil.example"></iframe>
+    <form action="https://evil.example"><input name="q"></form>
+    <object data="x.swf"></object><embed src="x.swf">
+    <a href="javascript:alert(1)">bad</a>
+    <a href="/p/other">good</a>
+    <img src="/img/a.jpg" onerror="fetch('https://evil.example')">
+    <p>Parkside Akku-Grastrimmer 20V</p>
+    </body></html>`;
+  const out = sanitizeArchivedHtml(html, "https://www.lidl.de/p/x");
+  assert.equal(/<script/i.test(out), false);
+  assert.equal(/<iframe/i.test(out), false);
+  assert.equal(/<form/i.test(out), false);
+  assert.equal(/<object/i.test(out), false);
+  assert.equal(/<embed/i.test(out), false);
+  assert.equal((out.match(/<base\b[^>]*>/g) ?? []).length, 1);
+  assert.equal(/http-equiv="refresh"/i.test(out), false);
+  assert.equal(/\son[a-z]+=/i.test(out), false);
+  assert.equal(/javascript:/i.test(out), false);
+  assert.equal(out.includes("Parkside Akku-Grastrimmer 20V"), true);
+  // base pinned to the captured URL so relative assets keep resolving
+  assert.equal(out.includes('<base href="https://www.lidl.de/p/x">'), true);
+  // marked as an archived copy inside the stored document itself
+  assert.equal(/Lidlr archived copy/.test(out), true);
+});
+
+test("sanitizeArchivedHtml keeps data:image sources but blocks data:text/html", () => {
+  const html = `<html><body><img src="data:image/png;base64,AAA"><a href="data:text/html;base64,AAA">x</a></body></html>`;
+  const out = sanitizeArchivedHtml(html, "https://www.lidl.de/p/x");
+  assert.equal(out.includes("data:image/png;base64,AAA"), true);
+  assert.equal(/href="data:text\/html/i.test(out), false);
+});
+
+test("isMeaningfulCapture rejects empty and bot-walled pages", () => {
+  assert.equal(isMeaningfulCapture("").ok, false);
+  assert.equal(isMeaningfulCapture("<html><body>hi</body></html>").ok, false);
+  const wall = `<html><body>${"<div>filler text for the access denied interstitial page. </div>".repeat(20)}Access Denied — our robot check blocked you. Please verify you are human.</body></html>`;
+  const wallResult = isMeaningfulCapture(wall);
+  assert.equal(wallResult.ok, false);
+  const nuxt = `<html><head><title>Parkside 20V</title></head><body><script>window.__NUXT_DATA__=[]</script><div class="product">${"<p>Powerful cordless grass trimmer with 25 cm cutting width and 20 V battery, including charger and telescopic shaft. </p>".repeat(30)}</div></body></html>`;
+  assert.equal(isMeaningfulCapture(nuxt).ok, true);
+});
+
+test("contentSha256 is a stable content fingerprint", () => {
+  assert.equal(contentSha256("<html>a</html>"), contentSha256("<html>a</html>"));
+  assert.notEqual(contentSha256("<html>a</html>"), contentSha256("<html>b</html>"));
+  assert.match(contentSha256("x"), /^[0-9a-f]{64}$/);
+});
+
+test("archiveRelPath uses per-snapshot ids and never collides", () => {
+  const a = archiveRelPath("5713000", "11111111-2222-3333-4444-555555555555");
+  const b = archiveRelPath("5713000", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+  assert.equal(a, "archives/5713000/11111111-2222-3333-4444-555555555555/index.html.gz");
+  assert.notEqual(a, b);
+  assert.throws(() => archiveRelPath("5713000", "../../etc/passwd"));
+});
+
+test("archiveRelPath sanitizes hostile ERP values", () => {
+  const rel = archiveRelPath("../../etc", "11111111-2222-3333-4444-555555555555");
+  assert.equal(rel.startsWith("archives/"), true);
+  assert.equal(rel.includes(".."), false);
+  assert.equal(safeErp("a/b\\c:d"), "a_b_c_d");
+});
+
+test("isSafeArchiveRelPath blocks traversal and unexpected shapes", () => {
+  assert.equal(isSafeArchiveRelPath("archives/5713000/11111111-2222-3333-4444-555555555555/index.html.gz"), true);
+  assert.equal(isSafeArchiveRelPath("archives/../secrets/index.html.gz"), false);
+  assert.equal(isSafeArchiveRelPath("archives//x/index.html.gz"), false);
+  assert.equal(isSafeArchiveRelPath("archives/x/11111111-2222-3333-4444-555555555555/../../etc/passwd"), false);
+  assert.equal(isSafeArchiveRelPath("images/abc.jpg"), false);
+});
+
+test("extractPageTitle decodes entities and strips tags", () => {
+  assert.equal(extractPageTitle("<title>Parkside &amp; Partner — 20 V</title>"), "Parkside & Partner — 20 V");
+  assert.equal(extractPageTitle("<title><b>Nested</b> title</title>"), "Nested title");
+  assert.equal(extractPageTitle("<html></html>"), null);
+});

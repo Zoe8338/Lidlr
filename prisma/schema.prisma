@@ -264,6 +264,7 @@ model Product {
   trackings       Tracking[]
   notifications   Notification[]
   manuals         Manual[]
+  pageArchives    PageArchive[]
   manualCheckedAt DateTime?
 }
 
@@ -396,6 +397,33 @@ model Notification {
 
   @@index([userId, createdAt])
   @@index([erpNumber, message])
+}
+
+// One row per preserved copy of an original Lidl product page. Snapshots are
+// never replaced: each capture creates a new row + files under
+// DATA_DIR/archives/<erp>/<snapshotId>/. erpNumber is intentionally nullable
+// with onDelete: SetNull — deleting a product keeps the historical snapshots.
+model PageArchive {
+  id          String   @id // randomUUID
+  erpNumber   String?
+  product     Product? @relation(fields: [erpNumber], references: [erpNumber], onDelete: SetNull)
+  countryCode String
+  // original Lidl URL as requested + the URL after redirects
+  url         String
+  finalUrl    String?
+  title       String?
+  // success | failed — failed rows only carry diagnostics, never serve files
+  status      String   @default("failed")
+  error       String?
+  bytes       Int?
+  sha256      String?
+  // path relative to DATA_DIR, e.g. archives/<erp>/<id>/index.html.gz
+  storedPath  String?
+  capturedAt  DateTime @default(now())
+
+  @@index([erpNumber, countryCode, capturedAt])
+  @@index([erpNumber, status])
+  @@index([status])
 }
 
 // One row per archived Lidl leaflet (weekly flyer) per country

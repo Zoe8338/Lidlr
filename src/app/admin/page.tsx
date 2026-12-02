@@ -39,6 +39,14 @@ import {
   adminSaveSpecs,
 } from "./productActions";
 import { adminImportParkPrice, adminMergeProducts, adminMergeSuggestion } from "./mergeActions";
+import {
+  adminArchiveMissing,
+  adminArchiveProduct,
+  adminCleanArchiveOrphans,
+  adminDeleteArchive,
+  adminRetryArchive,
+} from "./archiveActions";
+import { archiveStorageBytes } from "@/lib/archives";
 import { CatalogPanel } from "./CatalogPanel";
 import { findMergeSuggestions } from "@/lib/merge";
 import { ToastStack, type ToastItem } from "@/components/Toast";
@@ -63,6 +71,7 @@ const TAB_GROUPS: { label: string; tabs: readonly (readonly [string, string, str
       ["prices", "Price monitoring", "prices"],
       ["leaflets", "Leaflets", "leaflets"],
       ["media", "Media", "media"],
+      ["archives", "Archives", "media"],
     ],
   },
   {
@@ -1836,6 +1845,153 @@ async function Media({ kind, page, q, filter, sort }: { kind: string; page: numb
   );
 }
 
+
+// Product-page archive snapshots: capture requests, history, diagnostics and
+// storage use. Captures run as background jobs; results land here as toasts.
+async function Archives() {
+  const [rows, okCount, failedCount, unarchived] = await Promise.all([
+    prisma.pageArchive.findMany({ orderBy: { capturedAt: "desc" }, take: 50 }),
+    prisma.pageArchive.count({ where: { status: "success" } }),
+    prisma.pageArchive.count({ where: { status: "failed" } }),
+    prisma.product.count({
+      where: { listings: { some: { url: { not: null } } }, pageArchives: { none: { status: "success" } } },
+    }),
+  ]);
+  const bytes = archiveStorageBytes();
+  const unarchivedSamples = unarchived
+    ? await prisma.product.findMany({
+        where: { listings: { some: { url: { not: null } } }, pageArchives: { none: { status: "success" } } },
+        select: { erpNumber: true, title: true, titleEn: true },
+        orderBy: { lastSeen: "desc" },
+        take: 10,
+      })
+    : [];
+
+  return (
+    <>
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))" }}>
+        <div className="card">
+          <div className="title">Stored snapshots</div>
+          <div className="meta">{okCount} successful · {failedCount} failed</div>
+          <div className="meta">{(bytes / 1024 / 1024).toFixed(1)} MB on disk</div>
+        </div>
+        <div className="card">
+          <div className="title">Products without an archive</div>
+          <div className="meta">{unarchived} with a store page but no snapshot</div>
+          <div className="meta">capture below &darr;</div>
+        </div>
+      </div>
+
+      <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginTop: 16 }}>
+        <form action={adminArchiveProduct} className="card" style={{ padding: "12px 16px", flex: "1 1 280px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <input className="input" name="erp" placeholder="ERP number, e.g. 5713000" style={{ flex: "1 1 140px" }} required />
+          <button className="button" type="submit">Archive this product&rsquo;s page</button>
+        </form>
+        <form action={adminArchiveMissing} className="card" style={{ padding: "12px 16px", flex: "1 1 320px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <input className="input" type="number" name="max" min="1" max="500" defaultValue={50} style={{ width: 90 }} />
+          <button className="button" type="submit">Bulk-capture products without an archive</button>
+          <label className="check" style={{ flexBasis: "100%" }}>
+            <input type="checkbox" name="confirm" /> Confirm: fetches up to the limit of pages from Lidl
+          </label>
+        </form>
+        <form action={adminCleanArchiveOrphans} className="card" style={{ padding: "12px 16px", display: "flex", alignItems: "center" }}>
+          <button className="button ghost" type="submit">Clean orphaned archive files</button>
+        </form>
+      </div>
+
+      {unarchivedSamples.length ? (
+        <p className="meta" style={{ marginTop: 12 }}>
+          Recently seen without an archive:{" "}
+          {unarchivedSamples.map((p, i) => (
+            <span key={p.erpNumber}>
+              {i > 0 ? ", " : ""}
+              <Link href={`/products/${p.erpNumber}`}>{p.titleEn || p.title}</Link> ({p.erpNumber})
+            </span>
+          ))}
+          {unarchived > unarchivedSamples.length ? ` … and ${unarchived - unarchivedSamples.length} more` : ""}
+        </p>
+      ) : null}
+
+      <h2 className="section">Snapshots</h2>
+      <div className="table-scroll">
+        <table className="prices">
+          <thead>
+            <tr>
+              <th>Product</th>
+              <th>Country</th>
+              <th>Captured</th>
+              <th>Status</th>
+              <th>Size</th>
+              <th>Error</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="empty">No snapshots yet — request a capture above.</td>
+              </tr>
+            ) : (
+              rows.map((a) => (
+                <tr key={a.id} className={a.status !== "success" ? "media-unclaimed" : ""}>
+                  <td>
+                    {a.erpNumber ? (
+                      <Link href={`/products/${a.erpNumber}`}>{a.erpNumber}</Link>
+                    ) : (
+                      <span className="meta">product deleted</span>
+                    )}
+                  </td>
+                  <td>{countryFlag(a.countryCode)} {a.countryCode}</td>
+                  <td>{fmtDateTime(a.capturedAt)}</td>
+                  <td>
+                    <span className="badge" style={{ color: a.status === "success" ? "#1a7f37" : "crimson" }}>
+                      {a.status}
+                    </span>
+                  </td>
+                  <td>{a.bytes != null ? `${(a.bytes / 1024).toFixed(0)} kB` : ""}</td>
+                  <td className="meta" style={{ maxWidth: 260, overflowWrap: "anywhere" }}>{a.error ?? ""}</td>
+                  <td style={{ whiteSpace: "nowrap" }}>
+                    {a.status === "success" ? (
+                      <>
+                        <a href={a.erpNumber ? `/archives/${a.erpNumber}/${a.id}` : `/api/archives/${a.id}/page`}>View</a>{" "}
+                        <details style={{ display: "inline-block" }}>
+                          <summary className="button ghost" style={{ display: "inline-flex", color: "var(--red)", borderColor: "#f0c9c9", padding: "2px 8px" }}>
+                            Delete…
+                          </summary>
+                          <form action={adminDeleteArchive} style={{ marginTop: 6 }}>
+                            <input type="hidden" name="id" value={a.id} />
+                            <button className="button danger" type="submit">Confirm delete</button>
+                          </form>
+                        </details>
+                      </>
+                    ) : (
+                      a.erpNumber ? (
+                        <form action={adminRetryArchive}>
+                          <input type="hidden" name="id" value={a.id} />
+                          <button className="button ghost" type="submit">Retry capture</button>
+                        </form>
+                      ) : (
+                        <form action={adminDeleteArchive}>
+                          <input type="hidden" name="id" value={a.id} />
+                          <button className="button ghost" type="submit">Delete</button>
+                        </form>
+                      )
+                    )}
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+      <p className="meta" style={{ marginTop: 8 }}>
+        Successful snapshots are shown on their product page (“Archived version”). Failed captures are kept only as
+        diagnostics and are never served. Snapshots are never overwritten: each capture adds a new dated version.
+      </p>
+    </>
+  );
+}
+
 export default async function AdminPage({
   searchParams,
 }: {
@@ -1882,6 +2038,7 @@ export default async function AdminPage({
       {tab === "prices" ? <Prices /> : null}
       {tab === "leaflets" ? <Leaflets cc={cc} /> : null}
       {tab === "media" ? <Media kind={mediaKind} page={page} q={mq} filter={mf} sort={ms} /> : null}
+      {tab === "archives" ? <Archives /> : null}
       {tab === "jobs" ? <Jobs page={jpage} /> : null}
       {tab === "countries" ? <Countries /> : null}
       {tab === "notifications" ? <Notifications page={page} /> : null}
