@@ -29,7 +29,7 @@ import { adminToggleCountry } from "./countryActions";
 import { adminCreateApiKey, adminDeleteApiKey, adminRevokeApiKey } from "./apikeyActions";
 import { readKeyOnce } from "./keyonce";
 import { readJobStatus } from "./job";
-import { readFlash } from "./flash";
+import { consumeFlash } from "./flash";
 import {
   adminDeleteProduct,
   adminRefetchDetails,
@@ -111,7 +111,7 @@ function Tabs({ active, role }: { active: string; role: AdminRole }) {
 // durable JobRun table, so it survives restarts.
 async function AdminToasts() {
   const items: ToastItem[] = [];
-  const flash = readFlash();
+  const flash = consumeFlash();
   if (flash) {
     items.push({ id: "flash", ok: flash.ok, title: flash.ok ? "✓ Done" : "✗ Failed", detail: flash.message });
   }
