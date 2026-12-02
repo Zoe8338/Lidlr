@@ -13,7 +13,7 @@ export const ARCHIVE_HOST_SUFFIXES: readonly string[] = IMAGE_HOST_SUFFIXES.filt
 );
 
 // Max decompressed HTML kept per snapshot.
-export const ARCHIVE_MAX_HTML_BYTES = 8 * 1024 * 1024;
+export const ARCHIVE_MAX_HTML_BYTES = 20 * 1024 * 1024;
 
 export class ArchiveUrlError extends Error {}
 
@@ -67,7 +67,9 @@ export function contentSha256(html: string): string {
 }
 
 const REMOVED_BLOCKS =
-  /<script\b[^>]*>[\s\S]*?<\/script\s*>|<script\b[^>]*\/?>|<\/script\s*>|<noscript\b[^>]*>[\s\S]*?<\/noscript\s*>|<iframe\b[^>]*>[\s\S]*?<\/iframe\s*>|<iframe\b[^>]*\/?>|<\/iframe\s*>|<object\b[^>]*>[\s\S]*?<\/object\s*>|<object\b[^>]*\/?>|<embed\b[^>]*\/?>|<applet\b[^>]*>[\s\S]*?<\/applet\s*>|<form\b[^>]*>[\s\S]*?<\/form\s*>|<form\b[^>]*\/?>|<base\b[^>]*\/?>/gi;
+  /<noscript\b[^>]*>[\s\S]*?<\/noscript\s*>|<iframe\b[^>]*>[\s\S]*?<\/iframe\s*>|<iframe\b[^>]*\/?>|<\/iframe\s*>|<object\b[^>]*>[\s\S]*?<\/object\s*>|<object\b[^>]*\/?>|<embed\b[^>]*\/?>|<applet\b[^>]*>[\s\S]*?<\/applet\s*>|<form\b[^>]*>[\s\S]*?<\/form\s*>|<form\b[^>]*\/?>|<base\b[^>]*\/?>/gi;
+
+const SCRIPT_BLOCKS = /<script\b[^>]*>[\s\S]*?<\/script\s*>|<script\b[^>]*\/?>|<\/script\s*>/gi;
 
 // Sanitizes a captured product page for long-term storage and safe serving:
 // - every script/iframe/object/embed/form and the original <base> are removed
@@ -77,18 +79,25 @@ const REMOVED_BLOCKS =
 // - a <base href> pins the stored markup to the captured URL so relative
 //   images/stylesheets keep resolving against the original CDN
 // - a small banner marks the page as an archived copy
-export function sanitizeArchivedHtml(html: string, capturedUrl: string): string {
+export function sanitizeArchivedHtml(
+  html: string,
+  capturedUrl: string,
+  opts: { keepScripts?: boolean } = {},
+): string {
   let out = html.slice(0, ARCHIVE_MAX_HTML_BYTES);
 
   out = out.replace(REMOVED_BLOCKS, "");
+  if (!opts.keepScripts) out = out.replace(SCRIPT_BLOCKS, "");
   out = out.replace(/<meta[^>]+http-equiv\s*=\s*["']?refresh["'][^>]*>/gi, "");
   out = out.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)/gi, "");
   out = out.replace(/(href|src|action|formaction|poster)\s*=\s*("|')\s*(javascript|vbscript|data(?!:image\/)):?[^"']*\2/gi, '$1="#"');
   out = out.replace(/<a\b([^>]*)\bhref\s*=\s*("|')\s*(javascript|vbscript):[^"']*\2/gi, '<a$1href="#"');
 
   const base = `<base href="${escapeHtmlAttr(capturedUrl)}">`;
-  const banner =
-    '<div style="background:#0e62c4;color:#fff;font:13px/1.4 system-ui,sans-serif;padding:8px 14px">Lidlr archived copy &mdash; captured from the original Lidl page. Scripts are removed and links are disabled; this is not the live website.</div>';
+  const bannerText = opts.keepScripts
+    ? "Lidlr archived copy &mdash; captured from the original Lidl page. Runs in an isolated offline sandbox: no purchases, no sign-in; this is not the live website."
+    : "Lidlr archived copy &mdash; captured from the original Lidl page. Scripts are removed and links are disabled; this is not the live website.";
+  const banner = `<div style="background:#0e62c4;color:#fff;font:13px/1.4 system-ui,sans-serif;padding:8px 14px">${bannerText}</div>`;
   const head = `<meta name="robots" content="noindex">${base}${banner}`;
   if (/<head[^>]*>/i.test(out)) {
     out = out.replace(/<head([^>]*)>/i, `<head$1>${head}`);
@@ -100,6 +109,31 @@ export function sanitizeArchivedHtml(html: string, capturedUrl: string): string 
 
 function escapeHtmlAttr(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+// <img> URLs (absolute https, allowlisted Lidl hosts) for capture-time
+// inlining, deduped and capped. Pure, unit-testable.
+export function extractImageUrls(html: string, baseUrl: string, cap = 20): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const m of html.matchAll(/<img\b[^>]*>/gi)) {
+    const tag = m[0];
+    const src = tag.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    const raw = src?.[1] ?? src?.[2] ?? src?.[3];
+    if (!raw || raw.startsWith("data:")) continue;
+    try {
+      const u = new URL(raw, baseUrl);
+      if (u.protocol !== "https:" || !hostAllowed(u.hostname)) continue;
+      const abs = u.toString();
+      if (seen.has(abs)) continue;
+      seen.add(abs);
+      out.push(abs);
+    } catch {
+      // unresolvable image reference — left as-is
+    }
+    if (out.length >= cap) break;
+  }
+  return out;
 }
 
 // Stylesheet <link> tags whose resolved target is an allowlisted HTTPS Lidl

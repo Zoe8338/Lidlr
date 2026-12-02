@@ -393,6 +393,12 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
   border-radius: 10px;
   background: #fff;
 }
+
+/* the fallback screenshot reuses the frame sizing as a plain image */
+img.archive-viewer-frame {
+  height: auto;
+  object-fit: contain;
+}
 [data-theme="dark"] .archive-banner { background: #33290f; color: #e7cf8a; border-color: #4d3f16; }
 .field {
   display: block;

@@ -687,21 +687,39 @@ old specifications, references):
   leaflet-viewer-style pop-up, with the capture date and a snapshot selector when several versions
   exist). No archive link is shown until a snapshot exists; `/archives/<erp>` lists all snapshots
   of a product and `/archives/<erp>/<snapshotId>` is a standalone viewer.
-- **Capture method**: Lidl product pages are a Nuxt app with meaningful server-rendered HTML, so the
-  SSR response is captured through the SSRF-hardened fetcher (HTTPS-only, Lidl-storefront host
-  allowlist, redirect re-validation, private-IP blocking, byte + time caps) and **aggressively
-  sanitized before storage**: all scripts, iframes, forms, embeds, event handlers and
-  `http-equiv` refreshes are removed, and a `<base href>` pins relative assets to the captured URL.
-  There is deliberately **no headless browser** (heavy dependency + executing third-party JS);
-  the known limitation is that client-side-rendered extras and screenshots are not part of the
-  snapshot — the viewer explains this and falls back to readable archived markup.
+- **Capture method (1:1)**: with `ARCHIVE_BROWSER=1` (default in docker-compose; chromium is bundled
+  in the image) each page is first **rendered in headless chromium** — Lidl's gallery and most of
+  its markup are built by JavaScript, which a plain HTML fetch never sees. The browser walks the
+  page (auto-scroll) so lazy-loaded images load, request-intercepts everything on non-Lidl hosts
+  (trackers/ads are aborted before they leave the process), re-validates the final URL host, and
+  stores the rendered DOM plus a fallback screenshot. If the browser is missing or a render fails,
+  capture falls back to the SSR response via the SSRF-hardened fetcher (HTTPS-only, Lidl-storefront
+  host allowlist, redirect re-validation, private-IP blocking, byte + time caps). Everything is
+  then **sanitized before storage**: inline event handlers, iframes, forms, embeds and
+  `http-equiv` refreshes are always removed, a `<base href>` pins relative assets to the captured
+  URL, and scripts are only kept when `ARCHIVE_INTERACTIVE=1` (see serving isolation below).
 - **Storage**: gzip-compressed HTML under `data/archives/<erp>/<snapshotId>/index.html.gz` in the
   `lidlr-data` volume, one directory per snapshot — snapshots are **never overwritten or silently
   replaced**, identical content is deduplicated (sha256) instead, and a hard cap
-  (`MAX_SNAPSHOTS_PER_PRODUCT`, 50) only refuses *new* captures. Metadata (status, dates, sizes,
+  (`MAX_SNAPSHOTS_PER_PRODUCT`, 100) only refuses *new* captures. Metadata (status, dates, sizes,
   checksum, capture errors) lives in the `PageArchive` table; failed captures are recorded as
   `status = failed` rows for diagnostics only and are **never served**. Deleting a product keeps its
   historical snapshots (`onDelete: SetNull`).
+- **Serving isolation** (`ARCHIVE_INTERACTIVE`, default `1` in docker-compose): interactive mode
+  keeps the page's own scripts in the snapshot so the archived page **looks and behaves like the
+  live one** (working gallery, scrolling through images). It is a deliberate deviation from the
+  original "never execute archived JS" rule, made safe by double sandboxing: the serving route's
+  CSP keeps the document in an **opaque origin** (`sandbox allow-scripts` *without*
+  `allow-same-origin`) with `form-action 'none'` and no `allow-forms`/`allow-popups`/
+  `allow-top-navigation`, and both viewer iframes add `sandbox="allow-scripts"` on top. Archived
+  pages therefore have **no access to Lidlr cookies, sessions or APIs, cannot submit forms or
+  open windows — purchasing or signing in through an archive is impossible**. Snapshots captured
+  in interactive mode stay inert if you later run with `ARCHIVE_INTERACTIVE=0` (the strict CSP
+  denies script execution regardless of the stored markup). With `ARCHIVE_INTERACTIVE=0` the
+  stored HTML is script-free and served with `Content-Security-Policy: sandbox` — a fully static
+  rendition. The screenshot route (`/api/archives/<id>/screenshot`, a JPEG produced by Lidlr
+  itself) backs up the standalone viewer when the stored HTML can no longer be read. The page
+  endpoint is rate-limited.
 - **Serving isolation**: snapshots are served from `/api/archives/<id>/page` with
   `Content-Security-Policy: sandbox` (no `allow-same-origin`, no `allow-scripts`), and both viewer
   iframes add `sandbox=""` — archived content is untrusted, runs no JavaScript and cannot reach
@@ -715,11 +733,13 @@ old specifications, references):
   `ARCHIVE_REARCHIVE_DAYS > 0`, pairs whose newest snapshot is older than that many days get fresh
   historical versions; the default `0` archives each pair once. The crawl summary reports the
   batch as `archived`.
-- **The look is preserved**: at capture time the page's own stylesheets (allowlisted Lidl hosts,
-  max 8 files / 4 MB) are **inlined into the stored HTML**, so the archived page keeps the
-  original appearance even after Lidl removes the CSS from their CDN; relative image/font URLs
-  keep resolving against the pinned `<base href>`. Scripts are still stripped — the archived page
-  is a static, safe rendition of the original layout, not a re-execution of it.
+- **The look (and gallery) are preserved**: at capture time the page's own stylesheets
+  (allowlisted Lidl hosts, max 8 files / 4 MB) and up to 20 product images (≤1.5 MB each, 10 MB
+  total, `srcset`/`sizes` dropped on inlined tags) are **inlined into the stored HTML as data
+  URIs**, so the archived page keeps its original appearance — images included — even after Lidl
+  removes them from their CDN; relative image/font URLs keep resolving against the pinned
+  `<base href>`. With `ARCHIVE_INTERACTIVE=1` the page's own scripts hydrate the rendered DOM, so
+  the gallery is scrollable exactly like the live site, just without any purchase path.
 - **Admin controls** (Admin → Catalogue → Archives): request a capture for one product, bulk-capture
   products without an archive (confirmation checkbox, per-run limit through the shared job slots),
   view capture dates/statuses/errors, retry failed captures, delete individual snapshots, clean

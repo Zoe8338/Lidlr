@@ -1,5 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // keep puppeteer-core out of the bundler — it resolves chromium at runtime
+  serverExternalPackages: ["puppeteer-core"],
   images: {
     remotePatterns: [
       { protocol: "https", hostname: "www.lidl.*" },

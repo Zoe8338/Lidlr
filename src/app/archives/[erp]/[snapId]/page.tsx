@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
 import { prisma } from "@/lib/db";
+import { loadArchivedPage } from "@/lib/archives";
 import { BackButton } from "@/components/BackButton";
 import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
 
@@ -27,6 +28,12 @@ export default async function ArchiveSnapshotPage({
   });
 
   const title = product?.titleEn || product?.title || snap.title || `ERP ${erp}`;
+  const interactive = process.env.ARCHIVE_INTERACTIVE === "1";
+  // When the stored HTML cannot be served (file lost, storage change), the
+  // capture-time screenshot — when one exists — keeps the snapshot readable
+  // instead of showing a broken frame.
+  const html = await loadArchivedPage(snap.id);
+  const screenshot = html || !snap.screenshotPath ? null : `/api/archives/${snap.id}/screenshot`;
 
   return (
     <div className="pdf-viewer">
@@ -46,18 +53,32 @@ export default async function ArchiveSnapshotPage({
         </span>
         <Link href={`/archives/${erp}`}>All snapshots</Link>
       </div>
-      <iframe
-        key={snap.id}
-        className="archive-viewer-frame"
-        src={`/api/archives/${snap.id}/page`}
-        title={`Archived copy captured ${fmtDate(snap.capturedAt)}`}
-        sandbox=""
-        referrerPolicy="no-referrer"
-      />
+      {screenshot ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          className="archive-viewer-frame"
+          src={screenshot}
+          alt={`Screenshot of the archived Lidl page captured ${fmtDate(snap.capturedAt)}`}
+        />
+      ) : !html ? (
+        <p className="meta" style={{ margin: "16px 0" }}>
+          The stored snapshot file is no longer available. It may have been removed during storage maintenance — try
+          another snapshot from the list.
+        </p>
+      ) : (
+        <iframe
+          key={snap.id}
+          className="archive-viewer-frame"
+          src={`/api/archives/${snap.id}/page`}
+          title={`Archived copy captured ${fmtDate(snap.capturedAt)}`}
+          sandbox={interactive ? "allow-scripts" : ""}
+          referrerPolicy="no-referrer"
+        />
+      )}
       <p className="meta" style={{ margin: "10px 0 16px" }}>
-        The preserved page keeps its original layout. Scripts were removed when the snapshot was taken, so interactive
-        elements of the original page are disabled. If images or styles are missing, Lidl removed them from its own
-        servers after the capture.
+        {interactive
+          ? "The preserved page keeps its original layout and gallery. It runs inside an isolated sandbox with no access to Lidlr — purchases, sign-in and cookies are impossible."
+          : "The preserved page keeps its original layout. Scripts were removed when the snapshot was taken, so interactive elements of the original page are disabled. If images or styles are missing, Lidl removed them from its own servers after the capture."}
       </p>
     </div>
   );

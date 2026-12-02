@@ -8,17 +8,21 @@ import { countryFlag } from "@/lib/format";
 // the tracking dialog). The archived page itself is loaded from
 // /api/archives/<id>/page, which serves the sanitized snapshot with a
 // sandboxing CSP; the iframe adds sandbox="" on top, so the archived document
-// runs no scripts and has no access to Lidlr's origin.
+// has no access to Lidlr's origin. With interactive mode (ARCHIVE_INTERACTIVE=1)
+// the sandbox is relaxed to allow-scripts — galleries work like the live page,
+// but the opaque-origin sandbox still blocks cookies, forms and popups.
 export type ArchiveSnapshot = { id: string; label: string; cc: string; countryLabel: string };
 
 export function ArchiveLink({
   productTitle,
   snapshots,
   latestLabel,
+  interactive = false,
 }: {
   productTitle: string;
   snapshots: ArchiveSnapshot[];
   latestLabel: string;
+  interactive?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState(snapshots[0]?.id ?? "");
@@ -93,13 +97,17 @@ export function ArchiveLink({
                 </select>
               </span>
             </div>
-            <div className="archive-banner">Archived copy — not the live Lidl website. Scripts removed, links disabled.</div>
+            <div className="archive-banner">
+              {interactive
+                ? "Archived copy — not the live Lidl website. Runs offline in an isolated sandbox: no purchases, no sign-in, no cookies."
+                : "Archived copy — not the live Lidl website. Scripts removed, links disabled."}
+            </div>
             <iframe
               key={current.id}
               className="archive-frame"
               src={`/api/archives/${current.id}/page`}
               title={`Archived copy (${current.label})`}
-              sandbox=""
+              sandbox={interactive ? "allow-scripts" : ""}
               referrerPolicy="no-referrer"
             />
             <p className="archive-modal-foot">

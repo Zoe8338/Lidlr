@@ -280,6 +280,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
                         productTitle={product.titleEn || product.title}
                         snapshots={archivesByCountry.get(l.countryCode)!}
                         latestLabel={archivesByCountry.get(l.countryCode)![0].label}
+                        interactive={process.env.ARCHIVE_INTERACTIVE === "1"}
                       />
                     ) : null}
                   </td>

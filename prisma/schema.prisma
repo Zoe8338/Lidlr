@@ -419,6 +419,10 @@ model PageArchive {
   sha256      String?
   // path relative to DATA_DIR, e.g. archives/<erp>/<id>/index.html.gz
   storedPath  String?
+  // best-effort fallback screenshot from browser-rendered captures
+  screenshotPath String?
+  // true when the snapshot came from the headless-browser rendered DOM
+  rendered    Boolean  @default(false)
   capturedAt  DateTime @default(now())
 
   @@index([erpNumber, countryCode, capturedAt])

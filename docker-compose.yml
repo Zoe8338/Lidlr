@@ -62,6 +62,19 @@ services:
       # Admin dashboard (/admin): comma-separated emails allowed to use it.
       # Empty = dashboard disabled (its route returns 404 to everyone).
       ADMIN_EMAILS: "${ADMIN_EMAILS:-}"
+      # Product-page archives. ARCHIVE_BROWSER=1 renders pages in the bundled
+      # chromium before storing them so galleries and lazy-loaded images are
+      # part of the snapshot (falls back to a plain HTML fetch if it fails).
+      # ARCHIVE_INTERACTIVE=1 keeps the page's own scripts so the archived
+      # page looks/behaves like the live one — but only inside an isolated
+      # sandbox with no cookies, forms or popups, so purchasing through an
+      # archive is impossible. Set either to "0" for fully static snapshots.
+      ARCHIVE_BROWSER: "${ARCHIVE_BROWSER:-1}"
+      ARCHIVE_INTERACTIVE: "${ARCHIVE_INTERACTIVE:-1}"
+      # pages archived per country per crawl (0 disables archive-while-crawl)
+      ARCHIVE_PER_CRAWL: "${ARCHIVE_PER_CRAWL:-25}"
+      # polite pause between archive captures in bulk/crawl passes (ms)
+      ARCHIVE_DELAY_MS: "${ARCHIVE_DELAY_MS:-1000}"
 
 
   # The only translation engine — Mozilla Firefox Translations (Bergamot)

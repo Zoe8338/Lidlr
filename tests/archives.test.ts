@@ -4,6 +4,7 @@ import {
   ArchiveUrlError,
   archiveRelPath,
   contentSha256,
+  extractImageUrls,
   extractPageTitle,
   extractStylesheetLinks,
   hostAllowed,
@@ -80,6 +81,41 @@ test("sanitizeArchivedHtml keeps data:image sources but blocks data:text/html", 
   const out = sanitizeArchivedHtml(html, "https://www.lidl.de/p/x");
   assert.equal(out.includes("data:image/png;base64,AAA"), true);
   assert.equal(/href="data:text\/html/i.test(out), false);
+});
+
+test("sanitizeArchivedHtml keepScripts keeps page scripts for interactive serving", () => {
+  const html = `<html><head><script src="https://replay.lidl.de/static/app.js"></script><script>alert(1)</script></head>
+    <body onload="pwn()"><iframe src="https://evil.example"></iframe><a href="javascript:alert(1)">bad</a></body></html>`;
+  const out = sanitizeArchivedHtml(html, "https://www.lidl.de/p/x", { keepScripts: true });
+  // the page's own scripts survive so the archived page hydrates like the live one
+  assert.equal(out.includes("app.js"), true);
+  // inline handlers, frames and javascript: URLs are still stripped even in interactive mode
+  assert.equal(/\son[a-z]+=/i.test(out), false);
+  assert.equal(/<iframe/i.test(out), false);
+  assert.equal(/javascript:/i.test(out), false);
+  // default stays fully static
+  assert.equal(/<script/i.test(sanitizeArchivedHtml(html, "https://www.lidl.de/p/x")), false);
+});
+
+test("extractImageUrls resolves, dedupes and allowlists image sources", () => {
+  const html = `<body>
+    <img src="/img/relative.jpg">
+    <img src="https://replay.lidl.de/pic/absolute.webp">
+    <img src="https://replay.lidl.de/pic/absolute.webp">
+    <img src="data:image/png;base64,AAA">
+    <img src="http://www.lidl.de/insecure.jpg">
+    <img src="https://evil.example/tracker.png">
+    <img srcset="https://replay.lidl.de/hd.jpg 2x" src="https://replay.lidl.de/sd.jpg">
+  </body>`;
+  const urls = extractImageUrls(html, "https://www.lidl.de/p/x");
+  assert.deepEqual(urls, [
+    "https://www.lidl.de/img/relative.jpg",
+    "https://replay.lidl.de/pic/absolute.webp",
+    "https://replay.lidl.de/sd.jpg",
+  ]);
+  // cap is honored
+  const many = Array.from({ length: 30 }, (_, i) => `<img src="/img/${i}.jpg">`).join("");
+  assert.equal(extractImageUrls(many, "https://www.lidl.de/p/x", 5).length, 5);
 });
 
 test("isMeaningfulCapture rejects empty and bot-walled pages", () => {
