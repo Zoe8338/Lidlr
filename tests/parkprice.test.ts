@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { parseProduct } from "../src/lib/parkprice.ts";
+import { importImageUrls, parseProduct } from "../src/lib/parkprice.ts";
 
 const FULL = `
 <!doctype html><html><head>
@@ -87,6 +87,26 @@ describe("parseProduct", () => {
     assert.deepEqual(p.soldIn, ["AT", "CZ", "FI"]);
     const legacy = parseProduct(FULL);
     assert.deepEqual(legacy.soldIn, ["DE"]);
+  });
+
+  it("builds the aligned remote-image list (imageUrl first, deduped, max 4)", () => {
+    assert.deepEqual(
+      importImageUrls("https://www.park-price.com/media/products/a.jpg", [
+        "https://www.park-price.com/media/products/a.jpg",
+        "https://www.park-price.com/media/products/b.jpg",
+        "https://media.sit-connect.com/c.jpg",
+        "https://media.sit-connect.com/d.jpg",
+        "https://media.sit-connect.com/e.jpg",
+      ]),
+      [
+        "https://www.park-price.com/media/products/a.jpg",
+        "https://www.park-price.com/media/products/b.jpg",
+        "https://media.sit-connect.com/c.jpg",
+        "https://media.sit-connect.com/d.jpg",
+      ],
+    );
+    assert.deepEqual(importImageUrls(null, ["https://media.sit-connect.com/only.jpg"]), ["https://media.sit-connect.com/only.jpg"]);
+    assert.deepEqual(importImageUrls(null, []), []);
   });
 
   it("returns no soldIn countries when the block is absent", () => {

@@ -12,6 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { prisma } from "./db.ts";
+import { archiveImage } from "./images.ts";
 import { BRANDS } from "./lidl/catalog.ts";
 import { stripHtml } from "./lidl/details.ts";
 import { hostAllowed, IMAGE_HOST_SUFFIXES } from "./net.ts";
@@ -166,6 +167,27 @@ function parseSoldIn(mainHtml: string): string[] {
   for (const m of scope.matchAll(/fi fi-([a-z]{2})(?=["\s])/gi)) codes.add(m[1].toUpperCase());
   for (const m of scope.matchAll(/flags\/([a-z]{2})\.(?:png|svg|gif|webp)/gi)) codes.add(m[1].toUpperCase());
   return [...codes].slice(0, 40);
+}
+
+// Remote image list in the exact order the product page pairs URLs with stored
+// files (productImageSrcs: imageUrl first, then the gallery, deduped, max 4).
+export function importImageUrls(imageUrl: string | null, images: string[]): string[] {
+  return [...new Set([imageUrl ?? null, ...images].filter((x): x is string => !!x))].slice(0, 4);
+}
+
+// Archive the product's images during import so no extra backfill pass is
+// needed. A failed download keeps a "" placeholder so indices stay aligned
+// with the remote list; when nothing archived, null is returned and
+// storedImages stays unset so the backfill job can retry later.
+async function archiveImportImages(imageUrl: string | null, images: string[]): Promise<string[] | null> {
+  const urls = importImageUrls(imageUrl, images);
+  if (!urls.length) return null;
+  const files: string[] = [];
+  for (const u of urls) {
+    files.push((await archiveImage(u)) ?? "");
+    await sleep(150);
+  }
+  return files.some(Boolean) ? files : null;
 }
 
 export function parseProduct(html: string): ParsedParkPriceProduct {
@@ -385,6 +407,7 @@ export async function importParkPrice(
       const existing = await prisma.product.findUnique({ where: { erpNumber: shellErp }, select: { erpNumber: true } });
       if (!existing) {
         const brandInfo = matchBrandName(brand) ?? inferBrand(englishTitle);
+        const stored = await archiveImportImages(img ?? images[0] ?? null, images);
         await prisma.product.create({
           data: {
             erpNumber: shellErp,
@@ -400,6 +423,7 @@ export async function importParkPrice(
             imageUrl: img ?? images[0] ?? null,
             ...(images.length > (img ? 1 : 0) ? { images: JSON.stringify(images) } : {}),
             ...(soldIn.length ? { soldIn: JSON.stringify(soldIn) } : {}),
+            ...(stored ? { storedImages: JSON.stringify(stored) } : {}),
             ...(category ? { category: category.slice(0, 120) } : {}),
             ians: JSON.stringify([ian]),
             brandName: brandInfo?.brandName ?? null,
@@ -424,7 +448,7 @@ export async function importParkPrice(
     const changes: Record<string, string> = {};
     const p = await prisma.product.findUnique({
       where: { erpNumber: targetErp },
-      select: { title: true, titleEn: true, imageUrl: true, images: true, description: true, descriptionEn: true, category: true, soldIn: true },
+      select: { title: true, titleEn: true, imageUrl: true, images: true, storedImages: true, description: true, descriptionEn: true, category: true, soldIn: true },
     });
     const englishTitle = (title || "").trim();
     if (englishTitle && !p?.titleEn) {
@@ -447,6 +471,14 @@ export async function importParkPrice(
     if (images.length && !p?.imageUrl) changes.imageUrl = images[0];
     if (images.length > (img ? 1 : 0) && !parseJsonList(p?.images)) changes.images = JSON.stringify(images);
     if (Object.keys(changes).length && !dryRun) {
+      // archive inline when this run is what added the product's images
+      if ((changes.imageUrl || changes.images) && !p?.storedImages) {
+        const stored = await archiveImportImages(
+          (changes.imageUrl ?? p?.imageUrl) ?? null,
+          changes.images ? images : parseJsonList(p?.images),
+        );
+        if (stored) changes.storedImages = JSON.stringify(stored);
+      }
       await prisma.product.update({ where: { erpNumber: targetErp }, data: changes });
       summary.updated++;
     }
