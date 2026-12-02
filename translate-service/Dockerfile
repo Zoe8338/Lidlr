@@ -8,7 +8,9 @@
 #
 # Build:  docker compose build bergamot
 # Run:    docker compose up -d bergamot   (started automatically by Lidlr)
-FROM node:22-bookworm AS build
+# trixie toolchain: GCC 14. GCC 12 (bookworm) trips over -Werror=maybe-uninitialized
+# false positives in intgemm's AVX-512 headers when inlined into marian sources.
+FROM node:22-trixie AS build
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -32,6 +34,8 @@ COPY worker_main.cpp /src/mozilla-translations/inference/src/app/worker_main.cpp
 RUN printf '\nadd_executable(worker-cli worker_main.cpp)\ntarget_link_libraries(worker-cli PRIVATE bergamot-translator-source)\n' \
   >> /src/mozilla-translations/inference/src/app/CMakeLists.txt
 
+# BUILD_ARCH pins -march deterministically (x86-64-v2 = SSE4.1 baseline) instead
+# of -march=native, so the build never depends on the build host's CPU detection.
 RUN cmake -S /src/mozilla-translations/inference -B /build \
     -DCMAKE_BUILD_TYPE=Release \
     -DBLA_VENDOR=OpenBLAS \
@@ -41,9 +45,10 @@ RUN cmake -S /src/mozilla-translations/inference -B /build \
     -DCOMPILE_TESTS=OFF \
     -DUSE_STATIC_LIBS=ON \
     -DCOMPILE_CUDA=OFF \
+    -DBUILD_ARCH=x86-64-v2 \
   && cmake --build /build --target worker-cli -j"$(nproc)"
 
-FROM node:22-bookworm-slim
+FROM node:22-trixie-slim
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends libopenblas0 libgfortran5 libpcre2-8-0 zlib1g ca-certificates \
