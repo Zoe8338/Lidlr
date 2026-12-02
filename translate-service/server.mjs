@@ -21,7 +21,11 @@
 //
 // Env:
 //   PORT                     listen port (default 8900, internal)
-//   TRANSLATION_LANGS        source languages to load, comma separated
+//   TRANSLATION_LANGS        source languages to preload, comma separated
+//   TRANSLATION_MAX_PAIRS    cap on resident pairs; pairs beyond it stay
+//                            unavailable (default 25)
+//   TRANSLATION_LAZY_LOAD    "off" disables on-demand downloads for pairs
+//                            outside TRANSLATION_LANGS (default: on)
 //   TRANSLATE_TARGET         target language (default "en")
 //   TRANSLATION_WORKERS      parallel in-flight translations (default 4)
 //   TRANSLATION_MODEL_VERSION  optional registry revision pin (informational)
@@ -65,6 +69,94 @@ const langs = (process.env.TRANSLATION_LANGS || "")
   .split(",")
   .map((s) => s.trim().toLowerCase())
   .filter((s) => /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/.test(s));
+
+// On-demand loading: a translation request for a pair outside TRANSLATION_LANGS
+// starts a background download + worker spawn and answers 503 (transient — the
+// app retries); once the model is resident the pair behaves like any other.
+// Bounded by TRANSLATION_MAX_PAIRS so a stray language code cannot balloon
+// memory; failures back off for LAZY_RETRY_MS before the next attempt.
+const LAZY_LOAD = process.env.TRANSLATION_LAZY_LOAD !== "off";
+const MAX_PAIRS = Math.max(1, Number(process.env.TRANSLATION_MAX_PAIRS || 25));
+const LAZY_RETRY_MS = 10 * 60 * 1000;
+let registryCache = null;
+let registryError = null;
+let lazyChain = Promise.resolve();
+const lazyInFlight = new Set();
+const lazyFailed = new Map(); // pair -> { at, reason }
+
+async function getRegistry() {
+  if (registryCache) return registryCache;
+  try {
+    const r = await fetchWithTimeout(REGISTRY_URL, DOWNLOAD_TIMEOUT_MS);
+    registryCache = JSON.parse(await r.text());
+    registryError = null;
+    return registryCache;
+  } catch (e) {
+    registryError = e.message;
+    return null;
+  }
+}
+
+// Why a lazy load for this pair cannot (or need not) start right now, or null
+// when a load should proceed. Fast checks first; the registry probe only costs
+// a request once cached, so doomed pairs (unknown language, full) are answered
+// 404 immediately instead of burning one 503 retry cycle.
+async function lazyBlockedReason(pair) {
+  const f = lazyFailed.get(pair);
+  if (f && Date.now() - f.at < LAZY_RETRY_MS) return f.reason;
+  if (lazyInFlight.has(pair)) return null; // a load is already running — retry
+  if (state.pairs.size >= MAX_PAIRS) {
+    return `resident pair limit reached (TRANSLATION_MAX_PAIRS=${MAX_PAIRS})`;
+  }
+  const from = pair.split("-")[0];
+  const registry = await getRegistry();
+  if (!registry) return null; // cannot tell — let the background attempt retry
+  return pickModel(registry, from, TARGET) ? null : "no model for this pair in the Mozilla registry";
+}
+
+// Kick off a background load for one pair; serialized through lazyChain so
+// worker spawns (and their memory) stay staggered like at startup.
+function startLazyPair(pair, log) {
+  if (lazyInFlight.has(pair)) return;
+  lazyInFlight.add(pair);
+  const from = pair.split("-")[0];
+  lazyChain = lazyChain
+    .then(async () => {
+      if (state.pairs.has(pair)) return;
+      const registry = await getRegistry();
+      if (!registry) {
+        lazyFailed.set(pair, { at: Date.now(), reason: `Mozilla registry unreachable (${registryError})` });
+        return;
+      }
+      const registryModel = pickModel(registry, from, TARGET);
+      if (!registryModel) {
+        lazyFailed.set(pair, { at: Date.now(), reason: "no model for this pair in the Mozilla registry" });
+        return;
+      }
+      if (state.pairs.size >= MAX_PAIRS) {
+        lazyFailed.set(pair, { at: Date.now(), reason: `resident pair limit reached (TRANSLATION_MAX_PAIRS=${MAX_PAIRS})` });
+        return;
+      }
+      const dir = path.join(MODEL_DIR, pair);
+      repairMisnamedGz(dir);
+      let info = null;
+      if (manifestUsable(dir, registryModel)) {
+        info = JSON.parse(fs.readFileSync(manifestPath(dir), "utf8"));
+      } else {
+        const modelVersion = await downloadPair(from, TARGET, registry, registryModel, log);
+        info = { modelVersion, architecture: registryModel.architecture, releaseStatus: registryModel.releaseStatus };
+      }
+      registerPair(pair, info, log);
+      spawnWorker(pair, log);
+      await sleep(WORKER_SETTLE_MS);
+      log(`lazy load complete: ${pair} ready`);
+    })
+    .catch((e) => {
+      lazyFailed.set(pair, { at: Date.now(), reason: e.message });
+      log(`lazy load failed for ${pair}: ${e.message}`);
+    })
+    .finally(() => lazyInFlight.delete(pair));
+}
 
 const state = {
   phase: "starting", // starting | downloading | loading | ready | degraded
@@ -315,12 +407,9 @@ async function loadModels(log) {
   const required = langs.map((l) => `${l}-${TARGET}`);
   const missing = [];
   const unavailable = new Set(); // no registry entry at all
-  let registry = null;
-  try {
-    const r = await fetchWithTimeout(REGISTRY_URL, DOWNLOAD_TIMEOUT_MS);
-    registry = JSON.parse(await r.text());
-  } catch (e) {
-    state.lastError = `registry unreachable (${e.message}) — using cached models only`;
+  const registry = await getRegistry();
+  if (!registry) {
+    state.lastError = `registry unreachable (${registryError}) — using cached models only`;
     log(state.lastError);
   }
 
@@ -377,7 +466,8 @@ async function loadModels(log) {
 
   // readiness: every required pair either has a live worker or is permanently
   // unavailable (no registry entry / download failed). Workers load their model
-  // asynchronously; give them up to 5 minutes.
+  // asynchronously; give them up to 5 minutes. Lazily loaded pairs may also be
+  // resident by now — readiness only judges the required set.
   const deadline = Date.now() + 300000;
   while (Date.now() < deadline) {
     const pending = required.filter((p) => {
@@ -387,11 +477,11 @@ async function loadModels(log) {
     if (!pending.length) break;
     await sleep(500);
   }
-  const readyPairs = [...state.pairs.keys()].filter((p) => state.pairs.get(p).worker);
-  state.phase = readyPairs.length === required.length ? "ready" : "degraded";
+  const readyRequired = required.filter((p) => state.pairs.get(p)?.worker);
+  state.phase = readyRequired.length === required.length ? "ready" : "degraded";
   log(
-    `model loading complete: ${readyPairs.length}/${required.length} pairs ready` +
-      (state.phase === "degraded" ? ` — unavailable: ${required.filter((p) => !readyPairs.includes(p)).join(", ")}` : ""),
+    `model loading complete: ${readyRequired.length}/${required.length} pairs ready` +
+      (state.phase === "degraded" ? ` — unavailable: ${required.filter((p) => !readyRequired.includes(p)).join(", ")}` : ""),
   );
 }
 
@@ -474,6 +564,8 @@ const httpServer = http.createServer(async (req, res) => {
         lastError: state.lastError,
         engine: `${ENGINE} ${ENGINE_VERSION}`,
         requiredLanguages: langs,
+        residentPairs: state.pairs.size,
+        maxPairs: MAX_PAIRS,
         pairsReady: [...state.pairs.keys()].filter((p) => state.pairs.get(p).worker).length,
       });
     }
@@ -531,8 +623,26 @@ const httpServer = http.createServer(async (req, res) => {
       const pair = `${from}-${to}`;
       const entry = state.pairs.get(pair);
       if (!entry) {
-        return send(res, 404, {
-          error: { code: "unsupported_pair", message: `no model loaded for ${from}-${to}` },
+        // pairs outside TRANSLATION_LANGS load on demand: start the background
+        // download and answer transiently — the app's retry schedule picks the
+        // pair up once the model is resident
+        if (!LAZY_LOAD || to !== TARGET) {
+          return send(res, 404, {
+            error: { code: "unsupported_pair", message: `no model loaded for ${from}-${to}` },
+          });
+        }
+        const blocked = await lazyBlockedReason(pair);
+        if (blocked) {
+          return send(res, 404, {
+            error: { code: "unsupported_pair", message: `cannot load a model for ${from}-${to}: ${blocked}` },
+          });
+        }
+        startLazyPair(pair, log);
+        return send(res, 503, {
+          error: {
+            code: "model_loading",
+            message: `model for ${from}-${to} is being downloaded and loaded — retry shortly`,
+          },
         });
       }
       await acquireSlot();
@@ -563,8 +673,11 @@ const httpServer = http.createServer(async (req, res) => {
 
 const log = (line) => console.log(`[bergamot] ${line}`);
 httpServer.listen(PORT, () => log(`listening on :${PORT} (internal only)`));
-loadModels(log).catch((e) => {
+const boot = loadModels(log).catch((e) => {
   state.lastError = e.message;
   log(`model load failed: ${e.message}`);
   state.phase = "degraded";
 });
+// lazy loads queue behind startup so the pair cap sees the required pairs and
+// a lazy worker spawn never overlaps a startup one
+lazyChain = boot.then(() => {});

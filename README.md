@@ -231,14 +231,19 @@ ready, translations for it simply fail and keep the original text; they're
 retried automatically by later passes, so nothing breaks. Model downloads are
 skipped on restarts.
 
-- `TRANSLATION_LANGS` in `.env` selects the loaded `xx-en` pairs (default:
-  `de,fr,nl,it,es,pt,pl,cs,hu,bg`); each resident pair costs roughly
+- `TRANSLATION_LANGS` in `.env` selects the `xx-en` pairs preloaded at boot
+  (default: `de,fr,nl,it,es,pt,pl,cs,hu,bg`); each resident pair costs roughly
   100–200 MB RAM with the default base-memory models. Note: `hr-en` exists
   only as a Nightly (unverified) model in Mozilla's registry, so it is not
   loaded by default. On a small server, trim the list to the pairs you
   actually use, and/or set `TRANSLATION_ARCH=tiny` (~30 MB per pair, at some
   quality cost). Models load one worker at a time at startup, so booting
   never spikes past one model's memory.
+- Pairs outside `TRANSLATION_LANGS` load on demand: the first translation
+  request for such a pair starts a background download (worker spawn is
+  staggered) and answers a transient 503 that the app retries; the pair is
+  resident from then on. This is capped by `TRANSLATION_MAX_PAIRS` (default
+  25) and can be disabled with `TRANSLATION_LAZY_LOAD=off`.
 - CPU: one worker process per pair; `TRANSLATION_WORKERS` bounds how many
   translate concurrently. The app additionally caps in-flight requests with
   `TRANSLATION_MAX_CONCURRENCY`.
