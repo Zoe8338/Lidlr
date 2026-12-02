@@ -69,6 +69,8 @@ async function fetchText(url: string, log?: (s: string) => void): Promise<string
           "user-agent": UA,
           accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;0.8",
         },
+        // a hung connection must not stall the job silently forever
+        signal: AbortSignal.timeout(30000),
       });
       if (r.status === 200) return await r.text();
       if (r.status === 429 || r.status >= 500) {
@@ -202,9 +204,12 @@ export function parseProduct(html: string): ParsedParkPriceProduct {
 
   // gallery: og:image, the lightbox gallery array (full-size images, often
   // hosted on park-price.com itself) and any Lidl-CDN product images in the
-  // main section
+  // main section. The lightbox script sits AFTER the Similar Products section
+  // (and live pages no longer carry og:image at all), so the gallery array is
+  // taken from the full page — it is the product's own lightbox, not a
+  // similar-products one.
   const candidates: string[] = img ? [img] : [];
-  for (const g of mainHtml.matchAll(/galleryElements\s*=\s*\[([\s\S]{0,4000}?)\]/g)) {
+  for (const g of html.matchAll(/galleryElements\s*=\s*\[([\s\S]{0,4000}?)\]/g)) {
     for (const h of g[1].matchAll(/href:\s*["']([^"']+)["']/g)) {
       let u = decodeEntities(h[1] ?? "");
       if (u.startsWith("/")) u = `https://www.park-price.com${u}`;
@@ -376,6 +381,7 @@ export async function importParkPrice(
     dryRun,
   };
 
+  let processed = 0;
   for (const url of urls) {
     if (opts.shouldStop?.()) break;
     const key = url.replace(/^https?:\/\/www\.park-price\.com\/en\/product\//, "").split("/")[0];
@@ -384,11 +390,14 @@ export async function importParkPrice(
       summary.cached++;
       continue;
     }
+    processed++;
+    const at = `${processed}/${urls.length}`;
 
     await sleep(delay);
     const html = await fetchText(url, log);
     if (!html) {
       summary.failed++;
+      log(`${at} · ${key} — fetch failed after retries`);
       continue;
     }
     summary.fetched++;
@@ -437,6 +446,7 @@ export async function importParkPrice(
     }
     if (!targetErp) {
       summary.notInCatalog++;
+      log(`${at} · ${ian ?? "?"} — not in catalog (no product carries this IAN; run a crawl first or tick "create missing products")`);
       // never cache pages during a probe/dry-run, so a later real run retries them
       if (!dryRun) {
         state[key] = { ian, title, updated: 0, at: new Date().toISOString() };
@@ -482,6 +492,13 @@ export async function importParkPrice(
       await prisma.product.update({ where: { erpNumber: targetErp }, data: changes });
       summary.updated++;
     }
+    log(
+      `${at} · ${ian ?? "?"} → ${targetErp}${dryRun ? " (dry run)" : ""} — ${
+        Object.keys(changes).length
+          ? `updated ${Object.keys(changes).length} field${Object.keys(changes).length === 1 ? "" : "s"}${changes.storedImages ? " + images archived" : ""}`
+          : "already up to date"
+      }`,
+    );
     for (const mUrl of manuals) {
       if (dryRun) continue;
       await prisma.manual.upsert({

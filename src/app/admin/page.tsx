@@ -350,6 +350,10 @@ async function Jobs({ page }: { page: number }) {
           <input type="checkbox" name="createMissing" />
           create missing products (shells keyed <code>IAN-&lt;ian&gt;</code>)
         </label>
+        <label className="check">
+          <input type="checkbox" name="refetch" />
+          re-fetch pages already processed (needed after importer fixes — cached pages are skipped otherwise)
+        </label>
         {confirmBox}
         <button className="button" type="submit">Start ParkPrice import</button>
       </form>

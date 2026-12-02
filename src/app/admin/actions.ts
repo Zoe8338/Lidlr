@@ -164,12 +164,14 @@ async function runAdminJob(formData: FormData) {
       break;
     case "parkprice": {
       const createMissing = formData.get("createMissing") === "on";
+      const refetch = formData.get("refetch") === "on";
       await runJob("ParkPrice import", "parkprice", "all", requestedBy, async (job) => {
         const { importParkPrice } = await import("@/lib/parkprice");
         const lines: string[] = [];
         const summary = await importParkPrice({
           max: max ?? 300,
           createMissing,
+          refetch,
           shouldStop: job.cancelled,
           log: (line) => {
             lines.push(line);

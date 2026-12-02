@@ -75,6 +75,20 @@ describe("parseProduct", () => {
     ]);
   });
 
+  it("collects the gallery even when the lightbox script sits after Similar Products (live layout)", () => {
+    const html = `<body><h1>Cordless drill</h1>(IAN 494209)
+      <h2>Similar Products</h2>
+      <div class="similar"><img src="https://media.sit-connect.com/image/upload/other-product.jpg" alt="other"></div>
+      <script>
+        const galleryElements = [
+          { href: '/media/products/cccc3333.jpg', type: 'image' },
+        ];
+      </script></body>`;
+    const p = parseProduct(html);
+    assert.deepEqual(p.images, ["https://www.park-price.com/media/products/cccc3333.jpg"]);
+    assert.ok(!p.images.some((u) => u.includes("other-product")));
+  });
+
   it("parses the Sold in flags into ISO country codes", () => {
     const html = `<body><h1>Garden bag</h1>(IAN 509006)
       <p><strong class="me-1">Sold in:</strong>
