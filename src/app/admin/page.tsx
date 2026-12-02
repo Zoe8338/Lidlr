@@ -352,7 +352,8 @@ async function Jobs({ page }: { page: number }) {
         </label>
         <label className="check">
           <input type="checkbox" name="refetch" />
-          re-fetch pages already processed (needed after importer fixes — cached pages are skipped otherwise)
+          re-fetch pages already processed (only this bulk import caches pages —
+          the specific-products import always re-fetches)
         </label>
         {confirmBox}
         <button className="button" type="submit">Start ParkPrice import</button>
@@ -852,6 +853,7 @@ async function Products({ q, filter, page, keep, drop }: { q: string; filter: st
             Paste ParkPrice product URLs, URL slugs or IAN numbers — one per line, max 25.
             Matched products get ParkPrice&apos;s English title, description, images and manual links
             (fields that are still empty). Run a crawl first so crawled products carry IANs.
+            These pages are always re-fetched — cached bulk-import progress is ignored here.
           </span>
           <textarea
             className="input"
