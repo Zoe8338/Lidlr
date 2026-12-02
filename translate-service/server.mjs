@@ -110,6 +110,22 @@ function manifestPath(pair) {
 // A downloaded pair is usable when its manifest is complete (model path,
 // version and engine recorded) — an unchanged upstream model triggers no
 // re-download; changed ones fail the registry-path check below.
+// earlier builds gunzipped each download into a "<name>.gz" file (uncompressed
+// bytes under a .gz name) while config.yml references the plain names — on a
+// fresh volume every worker aborted with "Model file does not exist". Repair
+// such volumes in place on startup.
+function repairMisnamedGz(dir) {
+  for (const n of ["model.bin", "vocab.spm", "lex.bin"]) {
+    const wrong = path.join(dir, `${n}.gz`);
+    const right = path.join(dir, n);
+    try {
+      if (fs.existsSync(wrong) && !fs.existsSync(right)) fs.renameSync(wrong, right);
+    } catch {
+      // best effort — the download path below is the fallback
+    }
+  }
+}
+
 function manifestUsable(dir, registryModel) {
   try {
     const m = JSON.parse(fs.readFileSync(manifestPath(dir), "utf8"));
@@ -131,13 +147,12 @@ async function downloadPair(from, to, registry, registryModel, log) {
   fs.mkdirSync(dir, { recursive: true });
   const base = registry.baseUrl;
   const files = {
-    "model.bin.gz": registryModel.files.model.path,
-    "vocab.spm.gz": registryModel.files.vocab.path,
-    "lex.bin.gz": registryModel.files.lexicalShortlist.path,
+    "model.bin": registryModel.files.model.path,
+    "vocab.spm": registryModel.files.vocab.path,
+    "lex.bin": registryModel.files.lexicalShortlist.path,
   };
-  const hashes = { "model.bin.gz": registryModel.files.model.uncompressedHash || null };
+  const hashes = { "model.bin": registryModel.files.model.uncompressedHash || null };
   for (const [name, urlPath] of Object.entries(files)) {
-    const dest = path.join(dir, name);
     const r = await fetchWithTimeout(`${base}/${urlPath}`, DOWNLOAD_TIMEOUT_MS);
     const buf = Buffer.from(await r.arrayBuffer());
     // gzip integrity: node's zlib throws on a truncated/corrupt stream
@@ -146,8 +161,8 @@ async function downloadPair(from, to, registry, registryModel, log) {
     if (hashes[name] && sha256(un) !== hashes[name]) {
       throw new Error(`checksum mismatch for ${pair}/${name} — refusing to use the model`);
     }
-    fs.writeFileSync(dest, un);
-    log(`downloaded ${pair}/${name.replace(/\.gz$/, "")} (${Math.round(un.length / 1e6)} MB, checksum ok)`);
+    fs.writeFileSync(path.join(dir, name), un);
+    log(`downloaded ${pair}/${name} (${Math.round(un.length / 1e6)} MB, checksum ok)`);
     await sleep(250); // gentle on the model bucket
   }
   const modelVersion = `${registryModel.architecture}@${registryModel.files.model.path}`;
@@ -232,23 +247,32 @@ function spawnWorker(pair, log) {
   });
   child.stderr.on("data", (chunk) => {
     const text = chunk.toString().trim();
-    // the worker only emits fixed error markers, never source text
-    if (text) entry.lastError = text;
+    // the worker only emits fixed engine error markers (never source text) —
+    // surface them in the container log, they are the crash reason
+    if (text) {
+      entry.lastError = text;
+      log(`worker ${pair} stderr: ${text}`);
+    }
   });
-  child.on("exit", (code) => {
+  child.on("error", (err) => {
+    // spawn failures (binary missing/not executable): 'exit' never fires
+    entry.worker = null;
+    entry.lastError = `worker spawn failed: ${err.message}`;
+    log(`worker ${pair} spawn failed: ${err.message}`);
+  });
+  child.on("exit", (code, signal) => {
     entry.worker = null;
     if (entry.settleTimer) clearTimeout(entry.settleTimer);
     for (const resolve of entry.pending.splice(0)) resolve(null);
     if (!entry.stopping) {
-      const stderr = entry.lastError; // any fixed error marker the worker printed
+      const stderr = entry.lastError; // any engine error marker the worker printed
       entry.exitStreak = (entry.exitStreak || 0) + 1;
-      entry.lastError = code ? `worker exited (code ${code})` : "worker exited";
+      entry.lastError = signal ? `worker killed by ${signal}` : `worker exited (code ${code})`;
       const delay = Math.min(WORKER_RESTART_MS * entry.exitStreak, 15000);
-      const hint =
-        code === null && !stderr
-          ? " (killed by a signal — if this repeats the host is likely out of memory: reduce TRANSLATION_LANGS, set TRANSLATION_ARCH=tiny, or add swap)"
-          : "";
-      log(`worker ${pair} exited (code ${code}) — restarting in ${delay}ms${hint}`);
+      let why = "";
+      if (signal === "SIGKILL") why = " (out of memory — reduce TRANSLATION_LANGS, set TRANSLATION_ARCH=tiny, or add swap)";
+      else if (signal) why = stderr ? ` (${signal}: ${stderr.slice(0, 300)})` : ` (${signal} — engine crashed, no stderr)`;
+      log(`worker ${pair} ${entry.lastError} — restarting in ${delay}ms${why}`);
       setTimeout(() => spawnWorker(pair, log), delay);
     }
   });
@@ -299,6 +323,7 @@ async function loadModels(log) {
 
   for (const pair of required) {
     const dir = path.join(MODEL_DIR, pair);
+    repairMisnamedGz(dir);
     const registryModel = registry ? pickModel(registry, pair.split("-")[0], TARGET) : null;
     if (!registryModel) {
       // no registry entry for this pair (or registry unreachable): fall back to
