@@ -6,6 +6,7 @@ import { headers } from "next/headers";
 import { prisma } from "@/lib/db";
 import { currentUser, encryptSecret, endSession, issueLoginCode, revokeAllSessions, startSession, verifyLoginCode } from "@/lib/auth";
 import { sendLoginCode } from "@/lib/mail";
+import { EMAIL_LANGS } from "@/lib/email/i18n";
 import { clientIpFromHeaders, hit } from "@/lib/ratelimit";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -146,6 +147,8 @@ export async function saveNotifSettings(formData: FormData) {
   const user = await currentUser();
   if (!user) throw new Error("Sign in required");
   const notifyEmail = formData.get("notifyEmail") === "on";
+  const rawLang = String(formData.get("language") || "").trim().toLowerCase();
+  const language = EMAIL_LANGS.includes(rawLang) ? rawLang : null;
   const rawPhone = String(formData.get("whatsappPhone") || "").trim().replace(/[\s()-]/g, "");
   if (rawPhone && !PHONE_RE.test(rawPhone)) throw new Error("WhatsApp number must be in international format, e.g. +351912345678");
   const rawKey = String(formData.get("whatsappKey") || "").trim().slice(0, 200);
@@ -154,6 +157,7 @@ export async function saveNotifSettings(formData: FormData) {
   await prisma.user.update({
     where: { id: user.id },
     data: {
+      language,
       notifyEmail,
       notifyWhatsapp,
       whatsappPhone: rawPhone || null,

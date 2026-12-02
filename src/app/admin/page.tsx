@@ -1038,7 +1038,14 @@ async function Notifications({ page }: { page: number }) {
         Pending rows are picked up by the scheduler&apos;s delivery pass. Retrying a delivered
         notification re-sends it — only do that when the first send actually failed.
       </p>
-      <form action={adminSendTestEmail} style={{ margin: "8px 0 16px" }}>
+      <form action={adminSendTestEmail} style={{ margin: "8px 0 16px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <select name="template" defaultValue="generic" style={{ maxWidth: 220 }}>
+          <option value="generic">Simple test</option>
+          <option value="code">Verification code (sample)</option>
+          <option value="price-drop">Price-drop alert (sample)</option>
+          <option value="restock">Back-in-stock alert (sample)</option>
+          <option value="offer">Leaflet-offer alert (sample)</option>
+        </select>
         <button className="button ghost" type="submit">Send test email to me</button>
       </form>
       <div style={{ display: "grid", gap: 8 }}>

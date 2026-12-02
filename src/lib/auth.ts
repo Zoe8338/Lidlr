@@ -11,6 +11,9 @@ const SESSION_ABS_MS = Number(process.env.SESSION_ABS_DAYS || 7) * 24 * 3600 * 1
 const CODE_TTL_MS = 10 * 60 * 1000;
 const MAX_CODE_ATTEMPTS = 5;
 const CODE_LENGTH = 8;
+// Exported so the login-code email can state the real expiry without
+// duplicating the constant (keep in sync with CODE_TTL_MS above).
+export const CODE_TTL_MINUTES = CODE_TTL_MS / 60000;
 
 let cachedSecret: Buffer | null = null;
 

@@ -321,6 +321,8 @@ model Snapshot {
 model User {
   id             Int            @id @default(autoincrement())
   email          String         @unique
+  // Preferred language for outgoing emails (ISO 639-1); null = English.
+  language       String?
   notifyEmail    Boolean        @default(true)
   notifyWhatsapp Boolean        @default(false)
   whatsappPhone  String?

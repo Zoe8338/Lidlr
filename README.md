@@ -307,7 +307,8 @@ keyed `IAN-<ian>` (English title, image, manuals), which later surface as
 **merge suggestions** if a crawl finds the real ERP product.
 
 Optional env vars (put them in a `.env` next to `docker-compose.yml`, plain
-shell file format): `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM`, `RESEND_API_KEY`, `SITE_URL`,
+shell file format): `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM`, `MAIL_REPLY_TO`, `SUPPORT_EMAIL`,
+`RESEND_API_KEY`, `SITE_URL`,
 `CRAWL_SECRET`, `SCHEDULER_DISABLED`, `ADMIN_EMAILS`, `TRUST_PROXY` (set to `1`
 only behind a reverse proxy that overwrites `X-Forwarded-For`),
 `EXTRA_PDF_HOSTS` (comma-separated extra hostnames the PDF downloader may

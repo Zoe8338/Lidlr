@@ -6,6 +6,7 @@ import { ProductCard } from "@/components/ProductCard";
 import { DeleteAccountButton } from "@/components/DeleteAccountButton";
 import { BackButton } from "@/components/BackButton";
 import { fmtDate, fmtDateTime } from "@/lib/format";
+import { EMAIL_LANGS } from "@/lib/email/i18n";
 
 export const dynamic = "force-dynamic";
 
@@ -173,6 +174,16 @@ export default async function TrackingPage() {
             ) — to get alerts on WhatsApp, message their bot once to get your personal setup key, then paste it
             here. The key is used only to send your own notifications and is never shown to other users.
           </div>
+          <label>
+            <div style={{ color: "var(--muted)", fontSize: 13, marginBottom: 4 }}>
+              Email language
+            </div>
+            <select name="language" defaultValue={user.language ?? "en"}>
+              {EMAIL_LANGS.map((l) => (
+                <option key={l} value={l}>{l.toUpperCase()}</option>
+              ))}
+            </select>
+          </label>
           <label>
             <div style={{ color: "var(--muted)", fontSize: 13, marginBottom: 4 }}>
               WhatsApp number (with country code, e.g. +351912345678)

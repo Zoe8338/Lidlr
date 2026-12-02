@@ -5,6 +5,8 @@ import { prisma } from "@/lib/db";
 import { guardAdmin } from "@/lib/admin";
 import { recordAudit } from "@/lib/audit";
 import { sendMail } from "@/lib/mail";
+import { siteUrl } from "@/lib/site";
+import { testEmail, testCodeEmail, testProductAlertEmail } from "@/lib/email/templates";
 import { setFlash } from "./flash";
 
 // ---- System diagnostics (operations) -----------------------------------------
@@ -25,11 +27,33 @@ export async function adminCheckDb(formData: FormData) {
 }
 
 // Sends a test email to the signed-in admin using the configured provider.
+// Tests use sample data only: no login token is issued, no notification row
+// is touched, and the sample code is never stored.
+const TEST_TEMPLATES = new Set(["generic", "code", "price-drop", "restock", "offer"]);
+
 export async function adminSendTestEmail(formData: FormData) {
   const admin = await guardAdmin("notifications");
   try {
-    const ok = await sendMail(admin.email, "Lidlr · test email", "This is a test notification from your Lidlr admin dashboard. If you can read this, email delivery works.");
-    setFlash(ok ? `Test email sent to ${admin.email} — check the inbox (and spam folder).` : "Email send failed — check the provider configuration (SMTP_HOST/RESEND_API_KEY) in the server logs.", ok);
+    const templateRaw = String(formData.get("template") || "generic");
+    const template = TEST_TEMPLATES.has(templateRaw) ? templateRaw : "generic";
+    const opts = {
+      lang: admin.language,
+      siteUrl: siteUrl(),
+      manageUrl: `${siteUrl()}/alerts`,
+      supportEmail: process.env.SUPPORT_EMAIL || process.env.MAIL_FROM || null,
+    };
+    const msg =
+      template === "code"
+        ? testCodeEmail("0123 4567", opts)
+        : template === "price-drop"
+          ? testProductAlertEmail("price_drop", opts)
+          : template === "restock"
+            ? testProductAlertEmail("restock", opts)
+            : template === "offer"
+              ? testProductAlertEmail("on_sale", opts)
+              : testEmail(opts);
+    const ok = await sendMail(admin.email, msg.subject, msg.text, msg.html);
+    setFlash(ok ? `Test email (${template}) sent to ${admin.email} — check the inbox (and spam folder).` : "Email send failed — check the provider configuration (SMTP_HOST/RESEND_API_KEY) in the server logs.", ok);
   } catch (err) {
     setFlash(`Test email failed: ${err instanceof Error ? err.message : String(err)}`, false);
   }

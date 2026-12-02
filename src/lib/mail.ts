@@ -1,5 +1,8 @@
 import nodemailer from "nodemailer";
 import { siteUrl } from "./site.ts";
+import { CODE_TTL_MINUTES } from "./auth.ts";
+import { loginCodeEmail } from "./email/templates.ts";
+import { resolveLang } from "./email/i18n.ts";
 
 export function smtpConfigured(): boolean {
   return !!process.env.SMTP_HOST;
@@ -13,7 +16,16 @@ function fromAddress(): string {
   return process.env.MAIL_FROM || process.env.ALERT_FROM_EMAIL || "lidlr@localhost";
 }
 
-async function sendSmtp(to: string, subject: string, text: string, html?: string): Promise<boolean> {
+function replyToAddress(): string | undefined {
+  return process.env.MAIL_REPLY_TO || undefined;
+}
+
+export type SendOpts = {
+  headers?: Record<string, string>;
+  replyTo?: string;
+};
+
+async function sendSmtp(to: string, subject: string, text: string, html?: string, opts?: SendOpts): Promise<boolean> {
   const host = process.env.SMTP_HOST;
   if (!host) return false;
   try {
@@ -33,6 +45,8 @@ async function sendSmtp(to: string, subject: string, text: string, html?: string
       subject,
       text,
       ...(html ? { html } : {}),
+      replyTo: opts?.replyTo ?? replyToAddress(),
+      ...(opts?.headers ? { headers: opts.headers } : {}),
     });
     return true;
   } catch (e) {
@@ -41,13 +55,16 @@ async function sendSmtp(to: string, subject: string, text: string, html?: string
   }
 }
 
-async function sendResend(to: string, subject: string, text: string, html?: string): Promise<boolean> {
+async function sendResend(to: string, subject: string, text: string, html?: string, opts?: SendOpts): Promise<boolean> {
   const key = process.env.RESEND_API_KEY;
   if (!key) return false;
   try {
     const from = fromAddress();
     const payload: Record<string, unknown> = { from, to, subject, text };
     if (html) payload.html = html;
+    const replyTo = opts?.replyTo ?? replyToAddress();
+    if (replyTo) payload.reply_to = replyTo;
+    if (opts?.headers) payload.headers = opts.headers;
     const r = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
@@ -60,21 +77,22 @@ async function sendResend(to: string, subject: string, text: string, html?: stri
   }
 }
 
-export async function sendMail(to: string, subject: string, text: string, html?: string): Promise<boolean> {
-  if (smtpConfigured()) return sendSmtp(to, subject, text, html);
-  return sendResend(to, subject, text, html);
+export async function sendMail(to: string, subject: string, text: string, html?: string, opts?: SendOpts): Promise<boolean> {
+  if (smtpConfigured()) return sendSmtp(to, subject, text, html, opts);
+  return sendResend(to, subject, text, html, opts);
 }
 
-export async function sendLoginCode(to: string, code: string): Promise<boolean> {
+export async function sendLoginCode(to: string, code: string, lang?: string | null): Promise<boolean> {
   if (!emailConfigured()) {
     console.warn("[mail] no email provider configured; sign-in email not sent.");
     return false;
   }
-  const subject = `Lidlr login code: ${code}`;
-  const text = `Your Lidlr login code is ${code}. It is valid for 15 minutes.\n\nRequested from ${siteUrl()}. If this wasn't you, ignore this email.`;
-  const html = `
-<p style="font-size:16px">Your Lidlr login code is:</p>
-<p style="font-size:32px;font-weight:800;letter-spacing:6px">${code}</p>
-<p style="color:#66768a">Valid for 15 minutes. Requested from ${siteUrl()}.<br/>If this wasn't you, ignore this email.</p>`;
-  return sendMail(to, subject, text, html);
+  // The code must never appear in the subject line (subjects are logged by
+  // MTAs, spam filters and mail-search indexes).
+  const msg = loginCodeEmail(code, CODE_TTL_MINUTES, {
+    lang: resolveLang(lang),
+    siteUrl: siteUrl(),
+    supportEmail: process.env.SUPPORT_EMAIL || fromAddress(),
+  });
+  return sendMail(to, msg.subject, msg.text, msg.html);
 }
