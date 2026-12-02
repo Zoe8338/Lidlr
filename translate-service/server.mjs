@@ -224,6 +224,9 @@ function spawnWorker(pair, log) {
   });
   entry.worker = child;
   entry.buffer = Buffer.alloc(0);
+  // requests racing a worker that just died would emit EPIPE on stdin —
+  // the exit handler already fails their pending entries
+  child.stdin.on("error", () => {});
   // a worker that stays up for a while proves the host is not thrashing —
   // reset the crash backoff
   if (entry.settleTimer) clearTimeout(entry.settleTimer);
@@ -409,9 +412,13 @@ function translateOnPair(pair, text) {
     entry.worker.stdin.write(Buffer.from(text, "utf8").toString("base64") + "\n");
     setTimeout(() => {
       if (settled) return;
-      const i = entry.pending.indexOf(done);
-      if (i >= 0) entry.pending.splice(i, 1);
       settled = true;
+      // keep the pending tombstone: the worker answers strictly in request
+      // order, so its eventual line must be consumed by THIS slot — splicing
+      // it would shift every later response onto the wrong request. Kill the
+      // (wedged or over-slow) worker instead; the exit handler fails the
+      // remaining pending requests and respawns a fresh one.
+      entry.worker?.kill("SIGKILL");
       reject(Object.assign(new Error("translation timed out"), { code: "timeout" }));
     }, TRANSLATE_TIMEOUT_MS);
   });
@@ -535,7 +542,13 @@ const httpServer = http.createServer(async (req, res) => {
         return send(res, 200, { result });
       } catch (e) {
         return send(res, e.code === "model_not_ready" ? 503 : 500, {
-          error: { code: e.code || "inference_failed", message: e.code === "timeout" ? "translation timed out" : "the translation worker failed" },
+          error: {
+            code: e.code || "inference_failed",
+            message:
+              e.code === "timeout"
+                ? "translation timed out — the worker was restarted"
+                : state.pairs.get(pair)?.lastError || "the translation worker failed",
+          },
         });
       } finally {
         releaseSlot();
