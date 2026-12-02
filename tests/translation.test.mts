@@ -96,7 +96,7 @@ const { translateOne, translateMany, translateText, translateTitle, translateTit
 const { serviceLanguages, invalidateTranslations, cacheStats, translationStats, translationEnabled, serviceUrl } =
   await import("../src/lib/translate.ts");
 const { prisma } = await import("../src/lib/db.ts");
-const { localeToLang, isEnglishLocale, sourceHash, cacheKey, pairStatus } = await import("../src/lib/langs.ts");
+const { localeToLang, isEnglishLocale, sourceHash, cacheKey, pairStatus, guessLang } = await import("../src/lib/langs.ts");
 const { translatableSpecText, translateSpecsJson } = await import("../src/lib/specsTranslate.ts");
 const { reconcileTranslations } = await import("../src/lib/reconcile.ts");
 const { startAdminJob, requestCancel, recentJobRuns } = await import("../src/lib/jobs.ts");
@@ -338,6 +338,40 @@ describe("language provenance helpers", () => {
   it("source hashes change when the source text changes (stale-translation trigger)", () => {
     assert.notEqual(sourceHash("Alter Titel"), sourceHash("Neuer Titel"));
     assert.equal(sourceHash("Alter Titel"), sourceHash("Alter Titel"));
+  });
+
+  it("guesses the source language from distinctive diacritics", () => {
+    assert.equal(guessLang("Płyn do mycia naczyń"), "pl");
+    assert.equal(guessLang("Čištění koupelny"), "cs");
+    assert.equal(guessLang("Ľahká žehliaca doska"), "sk");
+    assert.equal(guessLang("Bio-Müllsäcke, 3 Rollen"), "de");
+    assert.equal(guessLang("Crème pour les mains"), "fr");
+    assert.equal(guessLang("Cucina così compatta"), "it");
+    assert.equal(guessLang("Cañón de agua"), "es");
+    assert.equal(guessLang("Champô para o cabelo"), "pt");
+    assert.equal(guessLang("Șampon uscat pentru păr"), "ro");
+    assert.equal(guessLang("Konyhai szűrő"), "hu");
+    assert.equal(guessLang("Įkroviklis telefonui"), "lt");
+    assert.equal(guessLang("Lādētājs autoakumulatoram"), "lv");
+    assert.equal(guessLang("Õhupuhur ning kompressor"), "et");
+    assert.equal(guessLang("Rengøringsmiddel"), "da");
+    assert.equal(guessLang("Sredstvo za pranje posuđa"), "hr");
+  });
+
+  it("guesses script-based languages", () => {
+    assert.equal(guessLang("Прахосмукачка"), "bg");
+    assert.equal(guessLang("Απορρυπαντικό"), "el");
+  });
+
+  it("refuses to guess ambiguous or ASCII-only text", () => {
+    assert.equal(guessLang("Aluminium set 12 pieces"), null);
+    assert.equal(guessLang("Aqua Cream 50 ml"), null);
+    assert.equal(guessLang(""), null);
+  });
+
+  it("falls back to stopwords when diacritics are ambiguous", () => {
+    assert.equal(guessLang("Champô para o cabelo"), "pt");
+    assert.equal(guessLang("Kaffee oder Tee für zuhause"), "de");
   });
 });
 

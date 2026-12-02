@@ -8,6 +8,9 @@
 //   title        -> Product.titleLanguage (set by the crawler)
 //   description  -> Product.descriptionLanguage (set by the manuals pass)
 //   specs        -> Product.specsLanguage
+// Legacy rows missing a language are backfilled first: storefront majority
+// vote, then a conservative text guess; anything still unresolved is counted
+// and skipped.
 //   stock/promo  -> the Listing's storefront country language
 //   offer titles -> the leaflet's country language
 //
@@ -19,7 +22,7 @@ import { prisma } from "./db.ts";
 import type { Prisma } from "@prisma/client";
 import { translateSpecsJson } from "./specsTranslate.ts";
 import { translateMany, translateTitle, translationEnabled, translationStats, lastServiceError } from "./translate.ts";
-import { isEnglishLang, langForCountry, sourceHash, localeToLang } from "./langs.ts";
+import { guessLang, isEnglishLang, langForCountry, sourceHash, localeToLang } from "./langs.ts";
 import { COUNTRIES } from "./lidl/catalog.ts";
 
 const CHUNK = 40;
@@ -56,35 +59,61 @@ function emptySummary(): TranslateAllSummary {
   };
 }
 
-// Legacy rows have no titleLanguage — resolve it from the storefronts the
-// product was crawled in (majority vote over Country.locale). Records that
-// cannot be resolved stay unknown and are counted, never guessed at.
-async function backfillTitleLanguages(productScope: object, limit: number): Promise<{ resolved: number; unknown: number }> {
+// Legacy rows have no source-language provenance — resolve it from the
+// storefronts the product was crawled in (majority vote over Country.locale);
+// titles, descriptions and spec tables are tracked separately because they are
+// captured from different storefronts. When the vote cannot decide (no
+// listings, or a tie), a conservative text guess is the last resort. Records
+// that stay unresolved are counted, never translated blind.
+const LANG_FIELDS = ["title", "description", "specs"] as const;
+type LangField = (typeof LANG_FIELDS)[number];
+
+const FIELD_LABEL: Record<LangField, string> = { title: "titles", description: "descriptions", specs: "spec tables" };
+
+async function backfillLanguages(field: LangField, productScope: object, limit: number): Promise<{ resolved: number; unknown: number }> {
+  const langField = `${field}Language`;
+  const enField = field === "title" ? "titleEn" : field === "description" ? "descriptionEn" : "specsEn";
+  const textWhere = field === "title" ? { title: { not: "" } } : { [field]: { not: null } };
   const pending = await prisma.product.findMany({
-    where: { titleEn: null, titleLanguage: null, ...productScope },
-    select: { erpNumber: true, listings: { select: { countryCode: true } } },
+    where: { [enField]: null, [langField]: null, ...textWhere, ...productScope } as Prisma.ProductWhereInput,
+    select: { erpNumber: true, [field]: true, listings: { select: { countryCode: true } } } as Prisma.ProductSelect,
     take: limit,
     orderBy: { lastSeen: "desc" },
   });
   let resolved = 0;
   let unknown = 0;
   for (const p of pending) {
+    const text = String((p as unknown as Record<string, string | null>)[field] ?? "");
     const counts = new Map<string, number>();
     for (const l of p.listings) {
       const lang = langForCountry(l.countryCode);
       if (lang) counts.set(lang, (counts.get(lang) ?? 0) + 1);
     }
-    if (!counts.size) {
-      unknown++;
-      continue;
-    }
     const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-    if (sorted.length > 1 && sorted[0][1] === sorted[1][1]) {
-      // no clear majority — leave unresolved rather than guess
+    const lang =
+      sorted.length === 1 || (sorted.length > 1 && sorted[0][1] > sorted[1][1])
+        ? sorted[0][0]
+        : guessLang(text);
+    if (!lang) {
       unknown++;
       continue;
     }
-    await prisma.product.update({ where: { erpNumber: p.erpNumber }, data: { titleLanguage: sorted[0][0] } }).catch(() => null);
+    if (isEnglishLang(lang)) {
+      // English source text is its own translation — complete the row directly
+      await prisma.product
+        .update({
+          where: { erpNumber: p.erpNumber },
+          data: {
+            [langField]: "en",
+            [enField]: field === "description" ? text.slice(0, 1500) : text,
+            [`${enField}Origin`]: "source",
+            [`${field}SourceHash`]: sourceHash(text),
+          } as Prisma.ProductUpdateInput,
+        })
+        .catch(() => null);
+    } else {
+      await prisma.product.update({ where: { erpNumber: p.erpNumber }, data: { [langField]: lang } }).catch(() => null);
+    }
     resolved++;
   }
   return { resolved, unknown };
@@ -93,6 +122,7 @@ async function backfillTitleLanguages(productScope: object, limit: number): Prom
 export async function translateEverything(
   opts: {
     max?: number;
+    all?: boolean;
     countries?: string[];
     languages?: string[];
     log?: (s: string) => void;
@@ -100,7 +130,7 @@ export async function translateEverything(
   } = {},
 ): Promise<TranslateAllSummary> {
   const log = opts.log ?? ((s: string) => console.log(`[translate-all] ${s}`));
-  const cap = opts.max ?? Number(process.env.TRANSLATE_BACKFILL_PER_RUN || 500);
+  const cap = opts.all ? Number.POSITIVE_INFINITY : opts.max ?? Number(process.env.TRANSLATE_BACKFILL_PER_RUN || 500);
   const countries = opts.countries?.map((c) => c.trim().toUpperCase()).filter(Boolean) ?? [];
   const languages = opts.languages?.map((l) => l.trim().toLowerCase()).filter(Boolean) ?? [];
   // language scope expands to every enabled storefront using it; country scope
@@ -131,10 +161,13 @@ export async function translateEverything(
   }
 
   // --- 0. legacy language backfill -------------------------------------------
-  const langs = await backfillTitleLanguages(productScope, Math.max(cap, 200));
-  summary.unknownLangs += langs.unknown;
-  if (langs.resolved) log(`resolved missing source languages for ${langs.resolved} products from their storefronts`);
-  if (langs.unknown) log(`${langs.unknown} products have an unknown source language — left untranslated (no language guessed).`);
+  const backfillLimit = opts.all ? 5000 : Math.max(cap, 200);
+  for (const field of LANG_FIELDS) {
+    const langs = await backfillLanguages(field, productScope, backfillLimit);
+    summary.unknownLangs += langs.unknown;
+    if (langs.resolved) log(`resolved missing ${FIELD_LABEL[field]} source languages for ${langs.resolved} products (storefront vote, text guess as fallback)`);
+    if (langs.unknown) log(`${langs.unknown} products have an unknown ${field} language — left untranslated (no language guessed).`);
+  }
 
   // --- 1. product titles ------------------------------------------------------
   // includes stale automatic translations (source text changed since they
@@ -156,7 +189,7 @@ export async function translateEverything(
     .filter((p) => !p.titleEn || (p.titleEnOrigin === "auto" && p.titleSourceHash !== sourceHash(p.title)))
     .filter((p) => p.titleLanguage);
   summary.titles.total = titleTodo.length;
-  summary.unsupportedLangs += titleCandidates.filter((p) => !p.titleEn && !p.titleLanguage).length;
+  summary.unknownLangs += titleCandidates.filter((p) => !p.titleEn && !p.titleLanguage).length;
   if (titleTodo.length) {
     const take = titleTodo.slice(0, cap);
     log(

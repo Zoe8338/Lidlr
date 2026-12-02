@@ -70,3 +70,80 @@ export const MOZILLA_PAIR_STATUS: Record<string, "release" | "nightly"> = {
 export function pairStatus(lang: string): "release" | "nightly" | "unavailable" {
   return MOZILLA_PAIR_STATUS[lang.toLowerCase()] ?? "unavailable";
 }
+
+// Last-resort source-language guess for legacy rows whose storefronts cannot
+// resolve a language (no listings, or a tie vote). Deliberately conservative —
+// a wrong guess produces a wrong translation, so it only answers when the text
+// carries distinctive evidence (script, unique diacritics, or enough
+// stopword mass).
+// Never returns "en": ASCII-only text is indistinguishable from several
+// languages and translating English through an xx->en model would fail anyway.
+const LANG_MARKS: Record<string, string[]> = {
+  pl: ["ł", "ś", "ź", "ż", "ń"],
+  lt: ["ė", "į", "ų"],
+  lv: ["ā", "ē", "ģ", "ķ", "ļ", "ņ", "ū"],
+  cs: ["ě", "ř", "ů", "ť"],
+  sk: ["ľ", "ĺ", "ŕ", "ô"],
+  hu: ["ő", "ű"],
+  ro: ["ă", "ș", "ş", "ț", "ţ", "â", "î"],
+  hr: ["đ", "ć"],
+  et: ["õ"],
+  da: ["æ", "ø", "å"],
+  sv: ["å", "ä", "ö"],
+  fi: ["ä", "ö"],
+  de: ["ß", "ä", "ö", "ü"],
+  es: ["ñ", "¿", "¡"],
+  pt: ["ã", "õ", "â", "ê", "ô"],
+  fr: ["ç", "è", "ê", "ë", "ï", "ù", "û", "ô", "à"],
+  it: ["è", "à", "ì", "ò"],
+};
+
+const LANG_STOPWORDS: Record<string, string[]> = {
+  de: ["der", "die", "das", "und", "mit", "für", "oder", "von"],
+  nl: ["het", "een", "van", "voor"],
+  fr: ["les", "des", "avec", "pour", "dans", "sous"],
+  it: ["della", "delle", "dello", "nel", "con", "per", "che"],
+  es: ["con", "del", "una", "uno", "por", "donde"],
+  pt: ["para", "não", "em", "até", "você", "também", "com"],
+  pl: ["oraz", "dla", "nie", "jest", "się"],
+  cs: ["pro", "nebo", "ale", "který"],
+  sk: ["pre", "alebo", "ktorý", "bolo"],
+  hr: ["za", "nije", "svaki"],
+  sl: ["in", "za", "kot"],
+  ro: ["pentru", "din", "este", "si", "cu"],
+  hu: ["és", "egy", "nincs"],
+  fi: ["ja", "sekä", "kanssa"],
+  sv: ["och", "för", "är"],
+  da: ["og", "til", "er"],
+  et: ["ning", "on", "ei"],
+  lv: ["un", "ir", "nav"],
+  lt: ["ir", "su", "yra"],
+};
+
+export function guessLang(text: string): string | null {
+  const s = (text || "").toLowerCase();
+  if (!s) return null;
+  if (/[\u0400-\u04FF]/.test(s)) return "bg";
+  if (/[\u0370-\u03FF]/.test(s)) return "el";
+  const scores = new Map<string, number>();
+  for (const [lang, marks] of Object.entries(LANG_MARKS)) {
+    let n = 0;
+    for (const m of marks) n += s.split(m).length - 1;
+    if (n) scores.set(lang, n);
+  }
+  const sorted = [...scores.entries()].sort((a, b) => b[1] - a[1]);
+  if (sorted.length === 1) return sorted[0][0];
+  if (sorted.length > 1 && sorted[0][1] > sorted[1][1]) return sorted[0][0];
+  const words = new Set(s.split(/[^a-z\u00e0-\u017f]+/).filter(Boolean));
+  const stop = new Map<string, number>();
+  for (const [lang, list] of Object.entries(LANG_STOPWORDS)) {
+    let n = 0;
+    for (const w of list) if (words.has(w)) n += w.length;
+    if (n) stop.set(lang, n);
+  }
+  // length-weighted: one 4+ letter stopword can decide, short shared words
+  // like "die" (de/en) or "in" (sl/en) never do on their own
+  const byStop = [...stop.entries()].sort((a, b) => b[1] - a[1]);
+  if (byStop.length && byStop[0][1] >= 4 && (byStop.length === 1 || byStop[0][1] > byStop[1][1])) return byStop[0][0];
+  return null;
+}

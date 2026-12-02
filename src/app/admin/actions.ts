@@ -111,15 +111,12 @@ async function runAdminJob(formData: FormData) {
       );
       break;
     case "titles": {
-      // scope: one storefront country OR one source language — never both
-      // (previously both could be selected and the language silently won;
-      // now the form enforces one). A language expands to every enabled
-      // storefront using it; empty = all countries.
-      const tcc = String(formData.get("tcc") || "").trim().toUpperCase();
+      // scope: optional source language (empty = everything) and either a
+      // per-run limit or all items on the website. A language expands to every
+      // enabled storefront using it.
       const tlang = String(formData.get("tlang") || "").trim().toLowerCase();
-      if (tlang && tlang !== "ALL" && tcc && tcc !== "ALL") {
-        throw new Error("Choose either a country or a language — not both");
-      }
+      const scope = String(formData.get("scope") || "limit").trim();
+      if (scope !== "limit" && scope !== "all") throw new Error("Invalid scope — use limit or all");
       let scopeCountries: string[] | undefined;
       let scopeLanguages: string[] | undefined;
       let scopeLabel: string | null = null;
@@ -128,16 +125,14 @@ async function runAdminJob(formData: FormData) {
         if (!scopeCountries.length) throw new Error("Unknown language");
         scopeLanguages = [tlang];
         scopeLabel = `lang:${tlang}`;
-      } else if (tcc && tcc !== "ALL") {
-        if (!COUNTRIES.some((c) => c.enabled && c.code === tcc)) throw new Error("Unknown or disabled country code");
-        scopeCountries = [tcc];
-        scopeLabel = tcc;
       }
-      await runJob(`translate everything${scopeLabel ? ` (${scopeLabel})` : ""}`, "titles", scopeLabel, requestedBy, async (job) => {
+      const runLabel = scopeLabel ? `${scopeLabel}${scope === "all" ? ", all" : ""}` : scope === "all" ? "all" : null;
+      await runJob(`translate everything${runLabel ? ` (${runLabel})` : ""}`, "titles", scopeLabel, requestedBy, async (job) => {
         const { translateEverything } = await import("@/lib/translateAll");
         const lines: string[] = [];
         const r = await translateEverything({
-          max,
+          max: scope === "all" ? undefined : max,
+          all: scope === "all",
           countries: scopeCountries,
           languages: scopeLanguages,
           shouldStop: job.cancelled,

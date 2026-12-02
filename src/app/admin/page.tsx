@@ -292,23 +292,24 @@ async function Jobs({ page }: { page: number }) {
           Each text is translated from its own source language; unsupported
           language pairs are reported and left untranslated. Idempotent — only
           untranslated or stale rows are touched, manual edits are never
-          overwritten. Scope it to one storefront country OR one source
-          language; leave both on “all” to cover everything.
+          overwritten. Optionally scope it to one source language, then choose
+          a per-run limit or translate all items on the website.
         </span>
-        <select name="tcc" defaultValue="ALL" className="input">
-          <option value="ALL">All countries</option>
-          {enabled.map((c) => (
-            <option key={c.code} value={c.code}>{countryFlag(c.code)} {c.code}</option>
-          ))}
-        </select>
-        <select name="tlang" defaultValue="ALL" className="input">
-          <option value="ALL">All languages</option>
+        <select name="tlang" defaultValue="" className="input">
+          <option value="">No selection — all languages</option>
           {langOptions.map((l) => (
             <option key={l.code} value={l.code}>{l.label}</option>
           ))}
         </select>
-        <span className="meta">Country and language are mutually exclusive — pick one or leave both on “all”.</span>
-        {limitInput("limit (default 500)")}
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <label className="check" style={{ whiteSpace: "nowrap" }}>
+            <input type="radio" name="scope" value="limit" defaultChecked /> Limit
+          </label>
+          <input className="input" name="max" type="number" placeholder="500" min={1} style={{ width: 90 }} />
+          <label className="check" style={{ whiteSpace: "nowrap" }}>
+            <input type="radio" name="scope" value="all" /> All items (whole website)
+          </label>
+        </div>
         <button className="button" type="submit">Run translation pass</button>
       </form>
       <form action={adminRunJob} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
