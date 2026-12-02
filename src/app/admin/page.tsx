@@ -335,7 +335,7 @@ async function Jobs({ page }: { page: number }) {
         <input type="hidden" name="job" value="parkprice" />
         <strong>Import from ParkPrice</strong>
         <span className="meta">
-          Match ParkPrice&apos;s English titles, images and manual links onto crawled products
+          Match ParkPrice&apos;s English titles, descriptions, images and manual links onto crawled products
           (via IAN numbers, so run a crawl first). Polite: 3 s between requests, resumes from
           cached progress. Limit = pages to process this run. For specific products only,
           use the targeted import on the Products tab.
@@ -841,7 +841,7 @@ async function Products({ q, filter, page, keep, drop }: { q: string; filter: st
         <form action={adminImportParkPrice} style={{ display: "grid", gap: 10, marginTop: 10 }}>
           <span className="meta">
             Paste ParkPrice product URLs, URL slugs or IAN numbers — one per line, max 25.
-            Matched products get ParkPrice&apos;s English title, image and manual links
+            Matched products get ParkPrice&apos;s English title, description, images and manual links
             (fields that are still empty). Run a crawl first so crawled products carry IANs.
           </span>
           <textarea

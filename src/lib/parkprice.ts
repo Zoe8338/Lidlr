@@ -1,8 +1,9 @@
 // Import ParkPrice (park-price.com) product data into Lidlr: English titles,
-// IAN numbers, images and manual links. Gently: single-threaded, seconds
-// between requests, robots-compliant (only sitemaps + public product pages;
-// /api/ and /forms/ are never touched). Progress is cached in
-// data/parkprice-progress.json so re-runs never re-download pages.
+// descriptions, brands, categories, images, IAN numbers and manual links.
+// Gently: single-threaded, seconds between requests, robots-compliant (only
+// sitemaps + public product pages; /api/ and /forms/ are never touched).
+// Progress is cached in data/parkprice-progress.json so re-runs never
+// re-download pages.
 //
 // IAN numbers come from Lidlr's own crawler (gridbox.data.ians): run a crawl
 // first so products carry IANs, then this import can match ParkPrice's pages.
@@ -12,6 +13,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { prisma } from "./db.ts";
 import { BRANDS } from "./lidl/catalog.ts";
+import { stripHtml } from "./lidl/details.ts";
+import { hostAllowed, IMAGE_HOST_SUFFIXES } from "./net.ts";
 
 export type ParkPriceSummary = {
   urls: number;
@@ -97,22 +100,144 @@ async function productUrls(delay: number, log?: (s: string) => void): Promise<st
   return all;
 }
 
-function parseProduct(html: string): { ian: string | null; title: string | null; img: string | null; manuals: string[] } {
-  const ian = html.match(/\(IAN ([0-9a-zA-Z]+)\)/)?.[1] ?? null;
-  const title =
-    html.match(/<h1>([^<]+)<\/h1>/)?.[1]
-      ?.replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, "&").replace(/&gt;/g, ">").replace(/&lt;/g, "<") ?? null;
-  const img = html.match(/<meta property="og:image" content="([^"]+)"/)?.[1] ?? null;
+function decodeEntities(s: string): string {
+  return s
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .trim();
+}
+
+export type ParsedParkPriceProduct = {
+  ian: string | null;
+  title: string | null;
+  img: string | null;
+  images: string[];
+  description: string | null;
+  brand: string | null;
+  category: string | null;
+  manuals: string[];
+};
+
+// value shown right after a "<strong>Label:</strong>" / "<th>Label:</th>" style
+// label; falls back to scanning the stripped page text
+function afterLabel(mainHtml: string, label: string): string | null {
+  const tagRe = new RegExp(
+    `${label}\\s*:?\\s*<\\/(?:strong|b|th|td|span|div|p)>\\s*(?:<[^>]+>\\s*)*([^<]{1,80})`,
+    "i",
+  );
+  const tag = mainHtml.match(tagRe);
+  if (tag) {
+    const v = decodeEntities(stripHtml(tag[1])).replace(/\s+/g, " ").trim();
+    if (v) return v.slice(0, 120);
+  }
+  const text = stripHtml(mainHtml).replace(/\s+/g, " ");
+  const textRe = new RegExp(
+    `\\b${label}\\s*:\\s*(.{1,80}?)(?=\\s+(?:Sold in|Description|Category|Brand)\\b|$)`,
+    "i",
+  );
+  const t = text.match(textRe);
+  const v = t ? t[1].replace(/\s+/g, " ").trim() : "";
+  return v ? v.slice(0, 120) : null;
+}
+
+// ParkPrice pages repeat the product block (mobile/desktop) and end the
+// product-specific content with a "Similar Products" section whose thumbnails
+// are other products' Lidl CDN images — never collect images from there.
+function mainSection(html: string): string {
+  const idx = html.search(/similar\s+products/i);
+  return idx > 0 ? html.slice(0, idx) : html;
+}
+
+export function parseProduct(html: string): ParsedParkPriceProduct {
+  const mainHtml = mainSection(html);
+  const ian = html.match(/\(IAN:? ([0-9a-zA-Z]+)\)/)?.[1] ?? null;
+  const h1 = html.match(/<h1>([^<]+)<\/h1>/)?.[1];
+  const title = h1 ? decodeEntities(h1) : null;
+
+  // og:image meta tag in either attribute order; content extracted separately
+  const og = html.match(/<meta[^>]+property=["']og:image["'][^>]*>/i)?.[0] ?? null;
+  const img = og ? decodeEntities(og.match(/content=["']([^"']+)['"]/i)?.[1] ?? "") || null : null;
+
+  // gallery: og:image plus any Lidl-CDN product images in the main section
+  const candidates: string[] = img ? [img] : [];
+  for (const m of mainHtml.matchAll(/<img\b[^>]+(?:data-src|src)=["']([^"']+)['"][^>]*>/gi)) {
+    const u = decodeEntities(m[1] ?? "");
+    if (/^https?:\/\//i.test(u)) candidates.push(u);
+  }
+  const images = [...new Set(
+    candidates.filter((u) => {
+      try {
+        return hostAllowed(new URL(u).hostname, IMAGE_HOST_SUFFIXES);
+      } catch {
+        return false;
+      }
+    }),
+  )].slice(0, 4);
+
+  // description: bullet list after the "Description" heading; falls back to
+  // the plain text block right after the heading
+  let description: string | null = null;
+  const head = mainHtml.match(/(^|>)\s*Description\s*:?\s*<\/(?:h[1-6]|strong|b|span|td|div|p)\s*>?/i);
+  if (head) {
+    const rest = mainHtml.slice((head.index ?? 0) + head[0].length, (head.index ?? 0) + head[0].length + 6000);
+    const ul = rest.match(/<ul\b[\s\S]*?<\/ul>/i);
+    if (ul) {
+      const bullets = [...ul[0].matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)]
+        .map((m) => decodeEntities(stripHtml(m[1])).replace(/\s+/g, " ").trim())
+        .filter(Boolean);
+      if (bullets.length) description = bullets.join("; ");
+    }
+    if (!description) {
+      const text = decodeEntities(stripHtml(rest)).replace(/\s+/g, " ").trim();
+      const cut = text.search(/\b(Price|Access required|Similar products)\b/i);
+      const block = (cut > 0 ? text.slice(0, cut) : text).trim();
+      if (block) description = block;
+    }
+  }
+  if (description) description = description.slice(0, 1200);
+
+  const brand = afterLabel(mainHtml, "Brand");
+  const category = afterLabel(mainHtml, "Category");
+
   // ParkPrice product pages link manuals two ways: a single "btnOpenPDF"
   // button and/or a "Download the file" table of <a class="downloads-link">,
   // sometimes several per language; both lead to Lidl's media.sit-connect.com
   // PDFs. Accept every .pdf anchor on the page.
   const manuals = [...new Set(
     [...html.matchAll(/<a\b[^>]*href=["']([^"']+\.pdf[^"']*)["'][^>]*>/gi)]
-      .map((m) => m[1])
+      .map((m) => decodeEntities(m[1]))
       .filter(Boolean),
   )];
-  return { ian, title, img, manuals };
+  return { ian, title, img, images, description, brand, category, manuals };
+}
+
+// Lidl own-brand lookup by an explicit ParkPrice brand label (falls back to
+// scanning the English title)
+function matchBrandName(brand: string | null): { brandName: string; brandSlug: string } | null {
+  if (!brand) return null;
+  const up = brand.trim().toUpperCase();
+  for (const b of BRANDS) {
+    const hit = b.queries.find((q) => q.toUpperCase() === up);
+    if (hit) return { brandName: hit, brandSlug: b.slug };
+  }
+  return null;
+}
+
+function parseJsonList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 // Best-effort brand inference from a ParkPrice English title.
@@ -198,7 +323,7 @@ export async function importParkPrice(
     updated: 0,
     created: 0,
     notInCatalog: 0,
-    notFound: targets.length - urls.length,
+    notFound: targets.length ? Math.max(0, targets.length - urls.length) : 0,
     failed: 0,
     manualsAdded: 0,
     dryRun,
@@ -220,29 +345,33 @@ export async function importParkPrice(
       continue;
     }
     summary.fetched++;
-    const { ian, title, img, manuals } = parseProduct(html);
+    const { ian, title, img, images, description, brand, category, manuals } = parseProduct(html);
+    const englishDescription = (description || "").trim() || null;
 
     const matchedErp = ian ? byIan.get(ian) ?? null : null;
     let targetErp: string | null = matchedErp;
     if (!matchedErp && createMissing && ian && !dryRun) {
       // No catalog match: create a shell product keyed by the IAN ("IAN-<ian>").
-      // It carries the English title/image/manuals now; if a later crawl finds
-      // the real ERP product, both carry the same IAN and surface as a merge
-      // suggestion in the admin Products tab.
+      // It carries the English title/description/images/manuals now; if a later
+      // crawl finds the real ERP product, both carry the same IAN and surface as
+      // a merge suggestion in the admin Products tab.
       const shellErp = `IAN-${ian}`;
       const englishTitle = (title || "").trim();
       const existing = await prisma.product.findUnique({ where: { erpNumber: shellErp }, select: { erpNumber: true } });
       if (!existing) {
-        const brand = inferBrand(englishTitle);
+        const brandInfo = matchBrandName(brand) ?? inferBrand(englishTitle);
         await prisma.product.create({
           data: {
             erpNumber: shellErp,
             title: englishTitle || shellErp,
             titleEn: englishTitle ? englishTitle : null,
-            imageUrl: img,
+            ...(englishDescription ? { descriptionEn: englishDescription, description: englishDescription } : {}),
+            imageUrl: img ?? images[0] ?? null,
+            ...(images.length > (img ? 1 : 0) ? { images: JSON.stringify(images) } : {}),
+            ...(category ? { category: category.slice(0, 120) } : {}),
             ians: JSON.stringify([ian]),
-            brandName: brand?.brandName ?? null,
-            brandSlug: brand?.brandSlug ?? null,
+            brandName: brandInfo?.brandName ?? null,
+            brandSlug: brandInfo?.brandSlug ?? null,
           },
         });
         summary.created++;
@@ -261,11 +390,19 @@ export async function importParkPrice(
     }
 
     const changes: Record<string, string> = {};
-    const p = await prisma.product.findUnique({ where: { erpNumber: targetErp }, select: { title: true, titleEn: true, imageUrl: true } });
+    const p = await prisma.product.findUnique({
+      where: { erpNumber: targetErp },
+      select: { title: true, titleEn: true, imageUrl: true, images: true, description: true, descriptionEn: true, category: true },
+    });
     const englishTitle = (title || "").trim();
     if (englishTitle && !p?.titleEn) changes.titleEn = englishTitle;
     if (englishTitle && !p?.title) changes.title = englishTitle;
     if (img && !p?.imageUrl) changes.imageUrl = img;
+    if (englishDescription && !p?.descriptionEn) changes.descriptionEn = englishDescription;
+    if (englishDescription && !p?.description) changes.description = englishDescription;
+    if (category && !p?.category) changes.category = category.slice(0, 120);
+    if (images.length && !p?.imageUrl) changes.imageUrl = images[0];
+    if (images.length > (img ? 1 : 0) && !parseJsonList(p?.images)) changes.images = JSON.stringify(images);
     if (Object.keys(changes).length && !dryRun) {
       await prisma.product.update({ where: { erpNumber: targetErp }, data: changes });
       summary.updated++;
