@@ -20,6 +20,7 @@ import { ProductCard } from "@/components/ProductCard";
 import { productImageSrcs } from "@/lib/images";
 import { CheckboxGroup, ParamSelect, ViewToggle, FilterButton, type GroupOption } from "@/components/Filters";
 import { PageNumbers } from "@/components/Pager";
+import { parseQuery, suggestionQuery } from "@/lib/searchQuery";
 
 // Shared catalogue view: one filtering implementation used by /products and
 // the dedicated brand/category pages. All state lives in the URL.
@@ -151,6 +152,7 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
   }));
 
   // ---------- active filter chips ----------
+  const suggestion = filters.q ? suggestionQuery(parseQuery(filters.q)) : null;
   const drop = (overrides: Record<string, string | string[] | null>) =>
     buildQs(merged, { page: null, ...overrides });
   const dropValue = (key: string, value: string) =>
@@ -383,6 +385,14 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
         </div>
       ) : null}
 
+      {suggestion ? (
+        <div className="chip-row">
+          <Link className="chip" href={drop({ q: suggestion })}>
+            Did you mean “{suggestion}”?
+          </Link>
+        </div>
+      ) : null}
+
       <div className="catalog-layout">
         <aside className="catalog-side">
           <form method="get" action="/products" className="filter-panel">
@@ -402,8 +412,9 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
         <div className="catalog-main">
           {result.total === 0 ? (
             <div className="empty">
-              No products match these filters. Try removing a filter or broadening the price range — the search also
-              understands German, French, Spanish, Italian and Portuguese terms.
+              No products match these filters. Try removing a filter, broadening the price range, or fewer search
+              words — the search requires every word to match, also understands German, French, Spanish, Italian
+              and Portuguese terms, and corrects small typos.
             </div>
           ) : view === "cards" ? (
             <div className="grid">

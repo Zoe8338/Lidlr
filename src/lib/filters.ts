@@ -2,7 +2,10 @@ import type { Prisma } from "@prisma/client";
 import { prisma } from "./db.ts";
 import { COUNTRIES, BASE_SUB_LINES } from "./lidl/catalog.ts";
 import { brandScope, categoryScope } from "./taxonomy.ts";
-import { variantsFor, tokenize, parsePriceOp } from "./search.ts";
+import { parsePriceOp } from "./search.ts";
+import { parseQuery } from "./searchQuery.ts";
+import { relevanceScore, type ScoreableProduct } from "./searchRanking.ts";
+import type { ParsedQuery } from "./searchQuery.ts";
 
 // Single reusable filtering service for the catalogue, category/brand pages
 // and search results. All filtering, counting and pagination happen in the
@@ -202,7 +205,13 @@ export async function resolveFilterSlugs(f: ProductFilters): Promise<ProductFilt
 
 // ---------- where builders ----------
 
-function searchCondition(f: ProductFilters): Prisma.ProductWhereInput | undefined {
+const SEARCH_FIELDS = ["title", "titleEn", "brandName", "description", "descriptionEn", "specs", "specsEn", "category"] as const;
+
+// Text matcher: AND across parsed query terms — every term must match the
+// product, each through OR over its variants (synonyms, plurals, corrections,
+// voltage forms) across the searchable fields. Identifiers (ERP/IAN) remain
+// top-level OR branches so "432809" or an IAN keeps working alongside text.
+function searchCondition(f: ProductFilters, parsed: ParsedQuery): Prisma.ProductWhereInput | undefined {
   const or: Prisma.ProductWhereInput[] = [];
   if (f.identifier) {
     // exact identifiers outrank text: ERP number or a listed IAN/EAN
@@ -210,20 +219,16 @@ function searchCondition(f: ProductFilters): Prisma.ProductWhereInput | undefine
     or.push({ ians: { contains: `"${f.identifier.replace(/"/g, "")}"` } });
   }
   if (f.code) or.push({ erpNumber: { contains: f.code } });
-  if (f.q) {
-    const tokens = tokenize(f.q);
-    for (const t of tokens) {
-      const vars = variantsFor(t);
-      or.push({
-        OR: vars.flatMap((v) => [
-          { title: { contains: v } },
-          { titleEn: { contains: v } },
-          { brandName: { contains: v } },
-          { description: { contains: v } },
-          { descriptionEn: { contains: v } },
-        ]),
-      });
-    }
+  if (parsed.terms.length) {
+    or.push({
+      AND: parsed.terms.map((term) => ({
+        OR: term.variants.flatMap((v) =>
+          SEARCH_FIELDS.map((field) => ({ [field]: { contains: v } })),
+        ).concat(
+          term.kind === "brand" ? term.variants.map((v) => ({ brandSlug: { contains: v } })) : [],
+        ),
+      })),
+    });
   }
   return or.length ? { OR: or } : undefined;
 }
@@ -280,7 +285,7 @@ export async function buildProductWhere(f: ProductFilters, opts: BuildOptions = 
   const and: Prisma.ProductWhereInput[] = [{ removed: false }];
 
   if (opts.exclude !== "search") {
-    const s = searchCondition(f);
+    const s = searchCondition(f, parseQuery(f.q));
     if (s) and.push(s);
   }
 
@@ -443,6 +448,43 @@ function orderByFor(f: ProductFilters): Prisma.ProductOrderByWithRelationInput[]
   }
 }
 
+// relevance sort for text searches: score the candidate set in one capped
+// query (candidates are already narrowed by the AND-of-terms matcher and the
+// active filters), order by score, then fetch only the page's rows — the same
+// two-phase pattern as priceSortedPage.
+export const RELEVANCE_SCAN_CAP = 10_000;
+
+async function relevanceSortedPage(
+  f: ProductFilters,
+  where: Prisma.ProductWhereInput,
+  parsed: ParsedQuery,
+): Promise<string[] | null> {
+  if (!parsed.terms.length) return null;
+  const rows = await prisma.product.findMany({
+    where,
+    select: {
+      erpNumber: true,
+      title: true,
+      titleEn: true,
+      brandName: true,
+      brandSlug: true,
+      category: true,
+      description: true,
+      descriptionEn: true,
+      specs: true,
+      specsEn: true,
+      lastSeen: true,
+    },
+    orderBy: [{ lastSeen: "desc" }, { erpNumber: "asc" }],
+    take: RELEVANCE_SCAN_CAP,
+  });
+  const scored = rows.map((r) => ({ erp: r.erpNumber, score: relevanceScore(r, parsed) }));
+  scored.sort((a, b) => b.score - a.score || a.erp.localeCompare(b.erp));
+  const size = f.pageSize === "all" ? MAX_PAGE_SIZE * 2 : f.pageSize;
+  const start = f.pageSize === "all" ? 0 : (f.page - 1) * size;
+  return scored.slice(start, start + size).map((s) => s.erp);
+}
+
 // price/discount sorts: aggregate the qualifying-listing price per product in
 // the database, order on those keys, then fetch only the page's rows.
 async function priceSortedPage(
@@ -485,8 +527,10 @@ export async function runProductQuery(input: ProductFilters): Promise<ProductQue
 
   let erpNumbers: string[] | undefined;
   if (total > 0) {
+    const parsed = parseQuery(f.q);
     const priceSorted = await priceSortedPage(f, where);
     if (priceSorted) erpNumbers = priceSorted.erpNumbers;
+    else if (f.sort === "relevance") erpNumbers = (await relevanceSortedPage(f, where, parsed)) ?? undefined;
   }
 
   const size = f.pageSize === "all" ? Math.min(total, MAX_PAGE_SIZE * 2) : f.pageSize;
