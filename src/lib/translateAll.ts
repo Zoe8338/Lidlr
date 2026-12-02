@@ -430,6 +430,10 @@ export async function translateEverything(
     log(
       `WARNING: ${summary.titles.total + summary.descriptions.total + summary.specs.total} rows needed translation but none succeeded. Last service error: ${lastServiceError() ?? "unknown"}. Originals were kept and will be retried by the next pass.`,
     );
+  } else if (summary.failed > 0) {
+    log(
+      `WARNING: ${summary.failed} rows failed this pass. Last service error: ${lastServiceError() ?? "unknown"}. Originals were kept and will be retried by the next pass.`,
+    );
   }
   return summary;
 }
