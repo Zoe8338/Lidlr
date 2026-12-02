@@ -676,6 +676,45 @@ page ("Anleitungen & Downloads", served from `manuals.sit-connect.com`). Lidlr a
 - Products whose page fetch **failed** (network, bot wall) are retried on the next pass —
   only pages that were actually fetched and contain no manuals are marked as checked.
 
+## Product page archive ("Archived version")
+
+Wayback Machine-style snapshots of the **original Lidl product pages**, stored and served by Lidlr
+so product information survives Lidl removing, changing or disabling a page (discontinued products,
+old specifications, references):
+
+- Product pages show two separate actions per country in the store-page column: **Official page ↗**
+  (the live Lidl page, new tab) and **Archived version** (opens Lidlr's preserved copy in a
+  leaflet-viewer-style pop-up, with the capture date and a snapshot selector when several versions
+  exist). No archive link is shown until a snapshot exists; `/archives/<erp>` lists all snapshots
+  of a product and `/archives/<erp>/<snapshotId>` is a standalone viewer.
+- **Capture method**: Lidl product pages are a Nuxt app with meaningful server-rendered HTML, so the
+  SSR response is captured through the SSRF-hardened fetcher (HTTPS-only, Lidl-storefront host
+  allowlist, redirect re-validation, private-IP blocking, byte + time caps) and **aggressively
+  sanitized before storage**: all scripts, iframes, forms, embeds, event handlers and
+  `http-equiv` refreshes are removed, and a `<base href>` pins relative assets to the captured URL.
+  There is deliberately **no headless browser** (heavy dependency + executing third-party JS);
+  the known limitation is that client-side-rendered extras and screenshots are not part of the
+  snapshot — the viewer explains this and falls back to readable archived markup.
+- **Storage**: gzip-compressed HTML under `data/archives/<erp>/<snapshotId>/index.html.gz` in the
+  `lidlr-data` volume, one directory per snapshot — snapshots are **never overwritten or silently
+  replaced**, identical content is deduplicated (sha256) instead, and a hard cap
+  (`MAX_SNAPSHOTS_PER_PRODUCT`, 50) only refuses *new* captures. Metadata (status, dates, sizes,
+  checksum, capture errors) lives in the `PageArchive` table; failed captures are recorded as
+  `status = failed` rows for diagnostics only and are **never served**. Deleting a product keeps its
+  historical snapshots (`onDelete: SetNull`).
+- **Serving isolation**: snapshots are served from `/api/archives/<id>/page` with
+  `Content-Security-Policy: sandbox` (no `allow-same-origin`, no `allow-scripts`), and both viewer
+  iframes add `sandbox=""` — archived content is untrusted, runs no JavaScript and cannot reach
+  Lidlr cookies, sessions or APIs. The endpoint is rate-limited.
+- **Admin controls** (Admin → Catalogue → Archives): request a capture for one product, bulk-capture
+  products without an archive (confirmation checkbox, per-run limit through the shared job slots),
+  view capture dates/statuses/errors, retry failed captures, delete individual snapshots, clean
+  orphaned files and see storage use. Captures only ever run from admin jobs — public browsing
+  never triggers outbound fetches.
+- **Legality/robots**: captures use the same public product URLs and polite pacing as the existing
+  crawler, fetch nothing behind CAPTCHAs or logins, and do not bypass anti-bot measures. Snapshots
+  are for personal, non-redistributed preservation via your own instance.
+
 ## Crawler mechanics (`src/lib/lidl/`)
 
 - `catalog.ts` — country registry (host, locale, assortment, currency) and the brand taxonomy. EU shops are

@@ -338,6 +338,62 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Archived Lidl store pages (product-page pop-up + /archives viewer) */
+.cell-store { white-space: nowrap; }
+.cell-store .archive-link { margin-left: 8px; padding: 2px 10px; font-size: 12.5px; }
+.archive-modal {
+  max-width: min(1100px, 96vw);
+  max-height: 94vh;
+  padding: 14px 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.archive-modal-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.archive-modal-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.archive-modal-facts { color: var(--muted); font-size: 13px; white-space: nowrap; }
+.archive-modal-select { font-size: 13px; padding: 2px 6px; }
+.archive-banner {
+  background: #fff6df;
+  color: #6e5407;
+  border: 1px solid #e8d9ab;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+.archive-frame {
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: 55vh;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+}
+.archive-modal-foot { color: var(--muted); font-size: 12px; margin: 0; }
+.archive-viewer-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: space-between;
+  align-items: baseline;
+  margin: 8px 0;
+  font-size: 13px;
+}
+.archive-viewer-frame {
+  width: 100%;
+  min-height: calc(100vh - 260px);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+}
+[data-theme="dark"] .archive-banner { background: #33290f; color: #e7cf8a; border-color: #4d3f16; }
 .field {
   display: block;
   margin: 0 0 12px;

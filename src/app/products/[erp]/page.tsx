@@ -12,6 +12,7 @@ import { convert, fmtEur, fmtLocal, getFxRates } from "@/lib/fx";
 import { emailConfigured } from "@/lib/mail";
 import { countryFlag, fmtDate } from "@/lib/format";
 import { productImageSrcs } from "@/lib/images";
+import { ArchiveLink, type ArchiveSnapshot } from "@/components/ArchiveLink";
 
 export const dynamic = "force-dynamic";
 
@@ -84,6 +85,25 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
     where: { erpNumber: erp },
     orderBy: { id: "asc" },
   });
+  // Preserved copies of the original Lidl page, newest first, grouped per
+  // country for the "Archived version" actions in the store-page column.
+  const archives = await prisma.pageArchive.findMany({
+    where: { erpNumber: erp, status: "success" },
+    orderBy: { capturedAt: "desc" },
+    take: 100,
+  });
+  const countryNames = new Map(product.listings.map((l) => [l.countryCode, l.country?.name ?? l.countryCode]));
+  const archivesByCountry = new Map<string, ArchiveSnapshot[]>();
+  for (const a of archives) {
+    const list = archivesByCountry.get(a.countryCode) ?? [];
+    list.push({
+      id: a.id,
+      label: fmtDate(a.capturedAt),
+      cc: a.countryCode,
+      countryLabel: countryNames.get(a.countryCode) ?? a.countryCode,
+    });
+    archivesByCountry.set(a.countryCode, list);
+  }
   const fx = await getFxRates();
   let specs: [string, string][] = [];
   try {
@@ -203,7 +223,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
               <th>Stock</th>
               <th>Promo</th>
               <th>Updated</th>
-              <th></th>
+              <th>Store page</th>
             </tr>
           </thead>
           <tbody>
@@ -244,11 +264,23 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
                   <td>{l.stockOk ? (l.stockTextEn ?? l.stockText ?? "Available online") : (l.stockTextEn ?? l.stockText) || "Out of stock online"}</td>
                   <td>{l.promoEn ?? (l.promo || "")}</td>
                   <td>{l.priceUpdatedAt ? fmtDate(l.priceUpdatedAt) : ""}</td>
-                  <td>
+                  <td className="cell-store">
                     {l.url ? (
-                      <a href={l.url} target="_blank" rel="noreferrer">
-                        {countryFlag(l.countryCode)} shop ↗
+                      <a
+                        href={l.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        title="Official Lidl page — opens in a new tab"
+                      >
+                        {countryFlag(l.countryCode)} Official page ↗
                       </a>
+                    ) : null}
+                    {archivesByCountry.get(l.countryCode)?.length ? (
+                      <ArchiveLink
+                        productTitle={product.titleEn || product.title}
+                        snapshots={archivesByCountry.get(l.countryCode)!}
+                        latestLabel={archivesByCountry.get(l.countryCode)![0].label}
+                      />
                     ) : null}
                   </td>
                 </tr>
@@ -260,6 +292,9 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
       <p style={{ color: "var(--muted)", fontSize: 12, marginTop: 8 }}>
         Lidlr checks Lidl’s online shops. Availability may be delayed and does not confirm stock on a local store
         shelf.
+        {archives.length
+          ? " “Archived version” opens a preserved copy of the page captured by Lidlr, shown in a pop-up — useful when Lidl has since removed or changed the original."
+          : " No archived copy of this store page exists yet — the archive link appears here once one has been captured."}
       </p>
 
       <h2 className="section">Price history by country</h2>
