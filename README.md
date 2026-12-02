@@ -206,7 +206,9 @@ rotating batch (`RECONCILE_LIMIT`, default 400) to fix anything stale).
 
 Translations are:
 
-- stored in `Product.titleEn` and cached in-process per title,
+- stored in `Product.titleEn` etc., persisted in the `TranslationCache` table
+  (keyed by source hash + source language + engine/model version, so a model
+  upgrade never silently reuses old translations),
 - shown on product cards (original underneath) and product pages,
 - backfilled on the next crawl for products already in the DB (one-time),
 - backfillable for old/off-catalog products without a full crawl:
@@ -214,27 +216,40 @@ Translations are:
 - optionally enriched with ParkPrice's English titles via the importer below.
 
 Failures degrade silently — the original name is kept and retried next run.
+Manually edited translations in the admin Products tab are protected: they are
+marked `manual` and only replaced when you tick "replace manual translations".
 
-### Bundled LibreTranslate
+### Bundled Bergamot translation service (Mozilla Firefox Translations)
 
-docker-compose runs the official `libretranslate/libretranslate` image
-(container `lidlr-translate`, internal port 5000) as the only translation
-engine. On **first start it downloads the language models (~5 minutes, ~2 GB
-disk)** — until a pair is ready, translations for it simply fail and keep the
-original text; they're retried automatically by later passes, so nothing
-breaks. Models persist in the `lt-models` volume.
+docker-compose builds the `translate-service/` image (`bergamot` service,
+container `lidlr-translate`, internal port 8900, **no host port**) as the only
+translation engine: native Bergamot/Marian NMT inference on CPU using Mozilla's
+currently published model registry. On **first start it downloads the models
+for the configured language pairs (~5 minutes, model files persist in the
+`bergamot-models` volume; SHA-256 checksums are verified)** — until a pair is
+ready, translations for it simply fail and keep the original text; they're
+retried automatically by later passes, so nothing breaks. Model downloads are
+skipped on restarts.
 
-- `LIBRETRANSLATE_LANGS` in `.env` limits the models loaded into RAM (default:
-  `en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da`); trim the list to cut
-  RAM/startup time.
-- CPU budget: `LIBRETRANSLATE_WORKERS` (gunicorn workers) x
-  `LIBRETRANSLATE_THREADS` (CTranslate2 threads per worker). Keep the product
-  near the host's physical core count; defaults are 4 x 2 = 8 for an 8-core
-  host.
-- Point the app at an external instance instead: set `LIBRETRANSLATE_URL` in
-  `.env` (leave it at the compose default `http://libretranslate:5000` when
-  self-hosting), plus `LIBRETRANSLATE_API_KEY` if that instance requires keys.
+- `TRANSLATION_LANGS` in `.env` selects the loaded `xx-en` pairs (default:
+  `de,fr,nl,it,es,pt,pl,cs,hu,bg`); each resident pair costs roughly 60–200 MB
+  RAM. Note: `hr-en` exists only as a Nightly (unverified) model in Mozilla's
+  registry, so it is not loaded by default.
+- CPU: one worker process per pair; `TRANSLATION_WORKERS` bounds how many
+  translate concurrently. The app additionally caps in-flight requests with
+  `TRANSLATION_MAX_CONCURRENCY`.
+- Point the app at an external instance instead: set `TRANSLATION_SERVICE_URL`
+  in `.env` (compose default `http://bergamot:8900`). The service exposes only
+  `/health`, `/ready`, `/v1/languages` and `POST /v1/translate`.
 - Disable translation entirely: set `AUTO_TRANSLATE=` (empty).
+- Health: the admin System tab shows the engine version, loaded pairs, model
+  versions and cache statistics; the health panel reports model readiness, not
+  just port availability.
+
+Migrating from the old LibreTranslate sidecar: nothing to do for data — the
+SQLite DB and all translated fields are kept. After verifying the new stack,
+remove the leftover model volume with
+`docker volume rm lidlr_lt-models` (it is no longer mounted by any service).
 
 ### ParkPrice catalog import (optional)
 

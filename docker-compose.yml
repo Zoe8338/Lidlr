@@ -7,7 +7,8 @@ services:
     container_name: lidlr
     restart: unless-stopped
     depends_on:
-      - libretranslate
+      bergamot:
+        condition: service_healthy
     ports:
       - "3000:3000"
     volumes:
@@ -18,15 +19,20 @@ services:
       # Set to "1" to disable the scheduler and drive crawls yourself.
       SCHEDULER_DISABLED: ""
       # Auto-translate titles + descriptions (default target English).
-      # One engine only: the bundled LibreTranslate sidecar below — fully
-      # local, no API keys, no rate limits. Set AUTO_TRANSLATE empty to
-      # disable translation entirely.
+      # One engine only: the bundled Bergamot sidecar below — Mozilla Firefox
+      # Translations models running fully locally (CPU), no API keys, no rate
+      # limits, no external requests. Set AUTO_TRANSLATE empty to disable
+      # translation entirely.
       AUTO_TRANSLATE: "${AUTO_TRANSLATE:-1}"
       TRANSLATE_TARGET: "${TRANSLATE_TARGET:-en}"
-      LIBRETRANSLATE_URL: "${LIBRETRANSLATE_URL-http://libretranslate:5000}"
-      LIBRETRANSLATE_API_KEY: "${LIBRETRANSLATE_API_KEY:-}"
-      # 24 h double-check pass: re-translates a rotating batch through the
-      # provider chain and fixes stored values that don't match.
+      TRANSLATION_SERVICE_URL: "${TRANSLATION_SERVICE_URL-http://bergamot:8900}"
+      # parallel requests to the translation sidecar (each is one CPU-bound
+      # inference; keep modest on small servers)
+      TRANSLATION_MAX_CONCURRENCY: "${TRANSLATION_MAX_CONCURRENCY:-4}"
+      TRANSLATION_TIMEOUT_MS: "${TRANSLATION_TIMEOUT_MS:-30000}"
+      # 24 h double-check pass: verifies stored automatic translations against
+      # their source hashes and re-translates stale/missing ones (manual edits
+      # are never touched).
       RECONCILE_LIMIT: "${RECONCILE_LIMIT:-}"
       # Session signing secret. Leave empty to auto-generate and persist one
       # in the data volume, or set your own random string.
@@ -58,35 +64,39 @@ services:
       ADMIN_EMAILS: "${ADMIN_EMAILS:-}"
 
 
-  # The only translation engine — LibreTranslate self-hosted, all on your
-  # own box, no external requests, no API keys. First start downloads the
-  # language models (~5 min, ~2 GB disk); they persist in the lt-models
-  # volume.
-  libretranslate:
-    image: libretranslate/libretranslate:latest
+  # The only translation engine — Mozilla Firefox Translations (Bergamot)
+  # running fully locally on CPU. Models come from Mozilla's official model
+  # registry at first start (checksum-verified, only the configured languages
+  # are downloaded) and persist in the bergamot-models volume. The service
+  # has no published ports — it is reachable only from lidlr via the compose
+  # network. The container name stays lidlr-translate so existing tooling
+  # (logs/health hints) keeps working.
+  bergamot:
+    build: ./translate-service
+    image: lidlr-bergamot
     container_name: lidlr-translate
     restart: unless-stopped
-    # the image's non-root user can't chown a freshly created named volume
-    # (PermissionError on .../argos-translate/packages) — run as root; the
-    # service has no published ports, so it stays internal to the compose net
-    user: "0:0"
     environment:
-      LT_DISABLE_WEB_UI: "true"
-      LT_UPDATE_MODELS: "false"
-      # CPU budget (defaults suit an 8-core host): WEB_WORKERS gunicorn
-      # processes x LT_THREADS CTranslate2 threads each. Keep the product
-      # near the host's physical core count — more oversubscribes and
-      # everything gets slower. 4 workers x 2 threads = 8.
-      WEB_WORKERS: "${LIBRETRANSLATE_WORKERS:-4}"
-      LT_THREADS: "${LIBRETRANSLATE_THREADS:-2}"
-      # limit loaded models (RAM); extend via LIBRETRANSLATE_LANGS in .env,
-      # e.g. add hr,sl,el,lt,lv,et if you track those shops heavily
-      LT_LOAD_ONLY: "${LIBRETRANSLATE_LANGS:-en,de,fr,nl,it,es,pt,pl,cs,sk,hu,ro,bg,fi,sv,da}"
-      # accept batches well above the client's 10-item batches without 400s
-      LT_BATCH_LIMIT: "${LIBRETRANSLATE_BATCH_LIMIT:-50}"
+      # source languages to load (RAM/disk); the models translate xx -> en.
+      # Extend via TRANSLATION_LANGS in .env, e.g. add sk,ro,el,fi,sv,da,lt,lv,et
+      TRANSLATION_LANGS: "${TRANSLATION_LANGS:-de,fr,nl,it,es,pt,pl,cs,hu,bg}"
+      TRANSLATE_TARGET: "${TRANSLATE_TARGET:-en}"
+      # parallel in-flight translations (CPU budget; one resident worker per
+      # language pair, requests are serialised inside each pair)
+      TRANSLATION_WORKERS: "${TRANSLATION_WORKERS:-4}"
+      # optional: pin the registry revision for traceability
+      TRANSLATION_MODEL_VERSION: "${TRANSLATION_MODEL_VERSION:-}"
     volumes:
-      - lt-models:/home/libretranslate/.local/share/argos-translate
+      - bergamot-models:/models
+    healthcheck:
+      # readiness: all configured language pairs are downloaded AND loaded
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8900)+'/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      # first start downloads models — allow several minutes
+      start_period: 15m
 
 volumes:
   lidlr-data:
-  lt-models:
+  bergamot-models:

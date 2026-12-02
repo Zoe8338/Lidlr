@@ -105,22 +105,28 @@ async function runAdminJob(formData: FormData) {
         JSON.stringify(await fetchLeaflets({ shouldStop: job.cancelled, onProgress: job.progress })),
       );
       break;
-      break;
     case "offers-eval":
       await runJob("re-evaluate leaflet offers", "offers-eval", null, requestedBy, async () =>
         `${await evaluateLeafletOffers()} notifications created`,
       );
       break;
     case "titles": {
-      // optional scope: one storefront country OR one source language (a
-      // language expands to every enabled storefront using it); empty = all
+      // scope: one storefront country OR one source language — never both
+      // (previously both could be selected and the language silently won;
+      // now the form enforces one). A language expands to every enabled
+      // storefront using it; empty = all countries.
       const tcc = String(formData.get("tcc") || "").trim().toUpperCase();
       const tlang = String(formData.get("tlang") || "").trim().toLowerCase();
+      if (tlang && tlang !== "ALL" && tcc && tcc !== "ALL") {
+        throw new Error("Choose either a country or a language — not both");
+      }
       let scopeCountries: string[] | undefined;
+      let scopeLanguages: string[] | undefined;
       let scopeLabel: string | null = null;
       if (tlang && tlang !== "ALL") {
         scopeCountries = COUNTRIES.filter((c) => c.enabled && c.locale.split("_")[0] === tlang).map((c) => c.code);
         if (!scopeCountries.length) throw new Error("Unknown language");
+        scopeLanguages = [tlang];
         scopeLabel = `lang:${tlang}`;
       } else if (tcc && tcc !== "ALL") {
         if (!COUNTRIES.some((c) => c.enabled && c.code === tcc)) throw new Error("Unknown or disabled country code");
@@ -133,6 +139,7 @@ async function runAdminJob(formData: FormData) {
         const r = await translateEverything({
           max,
           countries: scopeCountries,
+          languages: scopeLanguages,
           shouldStop: job.cancelled,
           log: (line) => {
             lines.push(line);

@@ -14,7 +14,7 @@ const COLORS: Record<HealthState, string> = {
 const PENDING = [
   { key: "db", label: "Database" },
   { key: "storage", label: "Storage" },
-  { key: "translate", label: "Translation sidecar" },
+  { key: "translate", label: "Translation service (Bergamot)" },
   { key: "mail", label: "Email delivery" },
   { key: "jobs", label: "Background jobs" },
 ];

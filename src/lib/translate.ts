@@ -1,210 +1,421 @@
-// Translation via the bundled, fully self-hosted LibreTranslate sidecar
-// (docker-compose "libretranslate" service): no external requests, no rate
-// limits, no API keys. Models auto-download on first start and persist in
-// the lt-models volume.
+// Translation via the bundled, fully self-hosted Bergamot sidecar (Mozilla
+// Firefox Translations engine — docker-compose "bergamot" service): no
+// external requests, no API keys, no rate limits. Models come from Mozilla's
+// official model registry, are checksum-verified and persist in a Docker
+// volume.
 //
-// Failures degrade silently: originals are kept and retried by later passes,
-// and the 24 h reconcile double-check re-verifies stored values.
+// The documented /v1/translate contract takes exactly ONE text per request
+// ({ from, to, text } -> { result }); multi-text workloads are fanned out
+// here with bounded concurrency. "auto" source detection is never used —
+// every call passes an explicit source language.
+//
+// Successful translations are cached persistently (TranslationCache table)
+// under an identity covering engine + model version + language pair + source
+// text hash. Failures are never cached — originals are kept and retried by
+// later passes.
+import { prisma } from "./db.ts";
+import { cacheKey, sourceHash, TARGET_LANG } from "./langs.ts";
 
-const TARGET = process.env.TRANSLATE_TARGET || "en";
-const CACHE = new Map<string, string | null>();
-// batch size per request: the sidecar translates items sequentially; 10 short
-// titles finish well inside the client timeout on a modest CPU
-const BATCH = 10;
-let lastWarn = 0;
-
-// last reason a sidecar request failed (null while requests succeed) —
-// surfaced by callers (translate-everything probe, health checks)
-let lastSidecarError: string | null = null;
-export function sidecarError(): string | null {
-  return lastSidecarError;
-}
-
-const LIBRE_URL = process.env.LIBRETRANSLATE_URL?.trim().replace(/\/$/, "");
-const LIBRE_KEY = process.env.LIBRETRANSLATE_API_KEY?.trim() || undefined;
-
-export function translationEnabled() {
-  return process.env.AUTO_TRANSLATE === "1" && Boolean(LIBRE_URL);
-}
-
-function warnOnce(msg: string) {
-  const now = Date.now();
-  if (now - lastWarn > 60000) {
-    console.warn(`[translate] ${msg}`);
-    lastWarn = now;
-  }
-}
-
-// LibreTranslate /translate: { q: string | string[], source, target, format: "text" }
-// -> { translatedText: string | string[] }
-function parseLibre(j: unknown, perLine: number): string[] | null {
-  const t = (j as { translatedText?: unknown } | null)?.translatedText;
-  if (Array.isArray(t) && t.length === perLine && t.every((x) => typeof x === "string")) {
-    return (t as string[]).map((s) => s.trim());
-  }
-  if (typeof t === "string") {
-    const parts = t.split("\n").map((s) => s.trim()).filter(Boolean);
-    return parts.length === perLine ? parts : null;
-  }
-  return null;
-}
-
-async function libreOnce(q: string[]): Promise<string[]> {
-  let r: Response;
-  try {
-    r = await fetch(`${LIBRE_URL}/translate`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        q,
-        source: "auto",
-        target: TARGET,
-        format: "text",
-        ...(LIBRE_KEY ? { api_key: LIBRE_KEY } : {}),
-      }),
-      signal: AbortSignal.timeout(60000),
-    });
-  } catch (e) {
-    lastSidecarError = `${LIBRE_URL} unreachable (${e instanceof Error ? e.message : e}) — is the lidlr-translate container up?`;
-    throw e;
-  }
-  if (r.status === 429 || r.status >= 500) {
-    lastSidecarError = `HTTP ${r.status} from ${LIBRE_URL}`;
-    throw Object.assign(new Error(`http:${r.status}`), { rate: true });
-  }
-  if (!r.ok) {
-    lastSidecarError = `HTTP ${r.status} from ${LIBRE_URL}`;
-    throw Object.assign(new Error(`http:${r.status}`), { rate: false });
-  }
-  const out = parseLibre(await r.json(), q.length);
-  if (out) {
-    lastSidecarError = null;
-    return out;
-  }
-  throw Object.assign(new Error("shape"), { rate: false });
-}
+const SERVICE_URL = process.env.TRANSLATION_SERVICE_URL?.trim().replace(/\/$/, "") || "";
+const ENGINE = "bergamot";
+const ENGINE_VERSION = "0.6.0";
+const TARGET = TARGET_LANG;
+// parallel in-flight requests to the sidecar (each maps to one CPU-bound
+// inference inside one resident worker per language pair)
+const MAX_CONCURRENCY = Math.max(1, Number(process.env.TRANSLATION_MAX_CONCURRENCY || 4));
+const TIMEOUT_MS = Math.max(2000, Number(process.env.TRANSLATION_TIMEOUT_MS || 30000));
+const RETRY_DELAYS_MS = (process.env.TRANSLATION_RETRY_DELAYS_MS || "2000,8000,30000")
+  .split(",")
+  .map((s) => Number(s.trim()))
+  .filter((n) => Number.isFinite(n) && n >= 0)
+  .slice(0, 5);
+const MAX_TEXT = 5000;
 
 const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
-let pace = 800;
-const WAITS = [5000, 15000, 60000, 300000];
+// ---- status + error surfacing ----------------------------------------------
 
-// circuit breaker: if the sidecar is down/starting up (model downloads take a
-// while on first boot), stop hammering it for a while; originals are kept and
-// retried by later passes
-let consecutiveFails = 0;
+export type TranslateStatus = "ok" | "cache" | "english" | "empty" | "unsupported" | "failed" | "disabled";
+
+export type TranslateOutcome = {
+  result: string | null;
+  status: TranslateStatus;
+  from: string;
+};
+
+let lastError: string | null = null;
+let lastErrorAt: number | null = null;
+let lastSuccessAt: number | null = null;
+let consecutiveTransientFails = 0;
 let suspendedUntil = 0;
-const BREAKER_TRIP = 10;
-const BREAKER_COOLDOWN_MS = 10 * 60 * 1000;
 
-async function withRetries(
-  q: string[],
-  keepOriginal: string,
-): Promise<string[] | null> {
-  if (!LIBRE_URL) {
-    warnOnce(
-      `no translation sidecar \u2014 set LIBRETRANSLATE_URL (docker-compose bundles and starts one automatically). ${keepOriginal}`,
-    );
+const g = globalThis as unknown as {
+  __lidlrTrStats?: { ok: number; cacheHits: number; failures: number; unsupported: number };
+};
+const stats = (g.__lidlrTrStats ??= { ok: 0, cacheHits: 0, failures: 0, unsupported: 0 });
+
+export function translationEnabled(): boolean {
+  return process.env.AUTO_TRANSLATE === "1" && Boolean(SERVICE_URL);
+}
+
+export function serviceUrl(): string {
+  return SERVICE_URL;
+}
+
+// last reason a service request failed (null while requests succeed) —
+// surfaced by callers (translate-everything probe, health checks)
+export function lastServiceError(): string | null {
+  return lastError;
+}
+
+export function translationStats() {
+  return {
+    ...stats,
+    lastSuccessAt: lastSuccessAt ? new Date(lastSuccessAt) : null,
+    lastFailureAt: lastErrorAt ? new Date(lastErrorAt) : null,
+    lastError,
+    breakerSuspendedUntil: suspendedUntil ? new Date(suspendedUntil) : null,
+  };
+}
+
+function noteFailure(message: string) {
+  lastError = message.slice(0, 300);
+  lastErrorAt = Date.now();
+  stats.failures++;
+}
+
+function noteSuccess() {
+  lastError = null;
+  lastSuccessAt = Date.now();
+  consecutiveTransientFails = 0;
+}
+
+// ---- language metadata (/v1/languages) -------------------------------------
+
+export type PairInfo = {
+  from: string;
+  to: string;
+  architecture: string | null;
+  releaseStatus: string | null;
+  modelVersion: string;
+  ready: boolean;
+};
+
+export type ServiceLanguages = {
+  engine: string;
+  engineVersion: string;
+  target: string;
+  phase: string | null;
+  pairs: PairInfo[];
+};
+
+type LangCache = { at: number; info: ServiceLanguages | null };
+const gLang = globalThis as unknown as { __lidlrTrLangs?: LangCache };
+const LANG_TTL_MS = 60_000;
+
+function invalidateLanguages() {
+  gLang.__lidlrTrLangs = undefined;
+}
+
+async function serviceFetch(path: string, init: RequestInit | undefined, timeoutMs: number): Promise<Response> {
+  return fetch(`${SERVICE_URL}${path}`, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+}
+
+export async function serviceLanguages(force = false): Promise<ServiceLanguages | null> {
+  if (!SERVICE_URL) return null;
+  const cached = gLang.__lidlrTrLangs;
+  if (!force && cached && Date.now() - cached.at < LANG_TTL_MS) return cached.info;
+  try {
+    const [langsRes, healthRes] = await Promise.all([
+      serviceFetch("/v1/languages", undefined, 4000),
+      serviceFetch("/health", undefined, 4000).catch(() => null),
+    ]);
+    if (!langsRes.ok) throw new Error(`HTTP ${langsRes.status} from /v1/languages`);
+    const info = (await langsRes.json()) as ServiceLanguages;
+    let phase: string | null = null;
+    if (healthRes?.ok) {
+      try {
+        phase = ((await healthRes.json()) as { phase?: string }).phase ?? null;
+      } catch {
+        phase = null;
+      }
+    }
+    const out = { ...info, phase };
+    gLang.__lidlrTrLangs = { at: Date.now(), info: out };
+    return out;
+  } catch (e) {
+    lastError = `translation service unreachable (${e instanceof Error ? e.message : e}) — is the lidlr-translate container up?`;
+    gLang.__lidlrTrLangs = { at: Date.now(), info: null };
     return null;
   }
-  if (Date.now() < suspendedUntil) return null;
-  let shapeFails = 0;
-  for (let attempt = 0; attempt < WAITS.length; attempt++) {
+}
+
+function modelVersionFor(langs: ServiceLanguages | null, from: string): string | null {
+  const pair = langs?.pairs.find((p) => p.from === from && p.to === TARGET);
+  return pair?.modelVersion ?? null;
+}
+
+// ---- bounded concurrency ----------------------------------------------------
+
+let inFlight = 0;
+const waiters: (() => void)[] = [];
+async function acquireSlot() {
+  if (inFlight < MAX_CONCURRENCY) {
+    inFlight++;
+    return;
+  }
+  await new Promise<void>((resolve) => waiters.push(resolve));
+  inFlight++;
+}
+function releaseSlot() {
+  inFlight--;
+  waiters.shift()?.();
+}
+
+// ---- single request with retries -------------------------------------------
+
+type RawResult = { result: string | null; code: "ok" | "unsupported" | "failed" };
+
+// one /v1/translate call, with retry/backoff for transient errors only.
+// unsupported_pair (404) is a permanent answer for this pair and is returned
+// as such — the caller keeps the original text and the pair shows up in
+// diagnostics instead of being retried forever.
+async function requestOnce(text: string, from: string): Promise<RawResult> {
+  let lastCode: RawResult["code"] = "failed";
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    if (Date.now() < suspendedUntil) return { result: null, code: "failed" };
+    let r: Response;
     try {
-      const out = await libreOnce(q);
-      pace = Math.max(800, Math.floor(pace / 2));
-      consecutiveFails = 0;
-      return out;
-    } catch (e: unknown) {
-      // timeouts count as rate-limited: a busy sidecar (CPU-bound, possibly
-      // still downloading models) is worth waiting for
-      const rate =
-        (e as { rate?: boolean })?.rate === true ||
-        (e instanceof Error && /abort|timeout|terminated/i.test(e.message));
-      if (!rate) {
-        if (e instanceof Error && e.message === "shape") {
-          if (++shapeFails >= 2) {
-            warnOnce(`unexpected response shape \u2014 ${keepOriginal}`);
-            return null;
-          }
-          await sleep(2000);
-          continue;
-        }
-        if (attempt >= 1) {
-          warnOnce(`translation request failed (${e instanceof Error ? e.message : e}) \u2014 ${keepOriginal}`);
-          return null;
-        }
-        await sleep(5000);
+      r = await serviceFetch(
+        "/v1/translate",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ from, to: TARGET, text }),
+        },
+        TIMEOUT_MS,
+      );
+    } catch (e) {
+      lastCode = "failed";
+      noteFailure(`translation service request failed (${e instanceof Error ? e.message : e})`);
+      consecutiveTransientFails++;
+      if (tripBreaker()) return { result: null, code: lastCode };
+      if (attempt < RETRY_DELAYS_MS.length) {
+        await sleep(RETRY_DELAYS_MS[attempt]);
         continue;
       }
-      consecutiveFails++;
-      if (consecutiveFails >= BREAKER_TRIP) {
-        suspendedUntil = Date.now() + BREAKER_COOLDOWN_MS;
-        warnOnce(
-          `translation sidecar unavailable \u2014 suspending for 10 min; originals are kept and retried later.`,
-        );
-        return null;
-      }
-      const wait = WAITS[Math.min(attempt, WAITS.length - 1)];
-      console.warn(`[translate] sidecar busy (attempt ${attempt + 1}) \u2014 retrying in ${Math.round(wait / 1000)}s.`);
-      await sleep(wait);
+      return { result: null, code: lastCode };
     }
-  }
-  warnOnce(`sidecar still unavailable after backoff \u2014 ${keepOriginal}`);
-  return null;
-}
-
-export async function batchRequestLines(lines: string[]): Promise<string[] | null> {
-  return (await withRetries(
-    lines.map((t) => t.slice(0, 300)),
-    "keeping original titles; they will be retried on the next run.",
-  )) as string[] | null;
-}
-
-export async function translateTitles(titles: string[]): Promise<Map<string, string | null>> {
-  const result = new Map<string, string | null>();
-  if (!translationEnabled()) return result;
-
-  const pending: string[] = [];
-  const seen = new Set<string>();
-  for (const t of titles) {
-    const key = (t ?? "").trim();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    if (CACHE.has(key)) result.set(key, CACHE.get(key) ?? null);
-    else pending.push(key);
-  }
-
-  for (let i = 0; i < pending.length; i += BATCH) {
-    const chunk = pending.slice(i, i + BATCH);
-    const out = await batchRequestLines(chunk);
-    if (out) {
-      chunk.forEach((t, k) => {
-        const v = out[k]?.trim() || null;
-        CACHE.set(t, v);
-        result.set(t, v);
-      });
-    } else {
-      for (const t of chunk) {
-        CACHE.set(t, null);
-        result.set(t, null);
+    if (r.ok) {
+      const j = (await r.json().catch(() => null)) as { result?: unknown } | null;
+      const result = typeof j?.result === "string" ? j.result.trim() : null;
+      if (result) {
+        noteSuccess();
+        return { result, code: "ok" };
+      }
+      noteFailure("translation service returned an unexpected response shape");
+      return { result: null, code: "failed" };
+    }
+    if (r.status === 404) {
+      const j = (await r.json().catch(() => null)) as { error?: { code?: string } } | null;
+      if (j?.error?.code === "unsupported_pair") {
+        stats.unsupported++;
+        return { result: null, code: "unsupported" };
       }
     }
-    if (i + BATCH < pending.length) await new Promise((r) => setTimeout(r, pace));
+    // 5xx/429 = transient (sidecar busy or still loading); other 4xx = permanent
+    if (r.status >= 500 || r.status === 429) {
+      lastCode = "failed";
+      noteFailure(`HTTP ${r.status} from translation service`);
+      consecutiveTransientFails++;
+      if (tripBreaker()) return { result: null, code: lastCode };
+      if (attempt < RETRY_DELAYS_MS.length) {
+        await sleep(RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      return { result: null, code: lastCode };
+    }
+    noteFailure(`HTTP ${r.status} from translation service`);
+    return { result: null, code: "failed" };
   }
-  return result;
+  return { result: null, code: lastCode };
 }
 
-export async function translateTitle(raw: string): Promise<string | null> {
-  if (!translationEnabled() || !raw?.trim()) return null;
-  const m = await translateTitles([raw]);
-  return m.get(raw.trim()) ?? null;
+function tripBreaker(): boolean {
+  const threshold = Math.max(1, Number(process.env.TRANSLATION_BREAKER_THRESHOLD || 8));
+  if (consecutiveTransientFails >= threshold) {
+    const suspendMs = Math.max(1000, Number(process.env.TRANSLATION_BREAKER_SUSPEND_MS || 10 * 60 * 1000));
+    suspendedUntil = Date.now() + suspendMs;
+    console.warn(
+      "[translate] translation service unavailable — suspending requests for 10 min; originals are kept and retried by later passes.",
+    );
+    return true;
+  }
+  return false;
 }
 
-export async function translateText(text: string): Promise<string | null> {
-  if (!translationEnabled()) return null;
-  const t = text.trim();
-  if (!t) return null;
-  const out = await withRetries([t.slice(0, 4000)], "keeping the original text.");
-  return out?.[0] ?? null;
+// ---- public API -------------------------------------------------------------
+// Language-aware core. Every function takes an explicit source language;
+// English source text is returned unchanged without touching the service.
+
+export async function translateOne(text: string, from: string): Promise<TranslateOutcome> {
+  const trimmed = (text ?? "").trim();
+  const src = (from ?? "").toLowerCase().trim();
+  if (!trimmed) return { result: null, status: "empty", from: src };
+  if (!translationEnabled()) return { result: null, status: "disabled", from: src };
+  if (src === TARGET) return { result: trimmed, status: "english", from: src };
+  if (!/^[a-z]{2,3}(-[a-z0-9]{2,8})?$/.test(src)) {
+    return { result: null, status: "unsupported", from: src };
+  }
+
+  const langs = await serviceLanguages();
+  const modelVersion = modelVersionFor(langs, src);
+  if (!modelVersion) {
+    // pair not loaded / service unreachable: a definitive answer from the
+    // languages endpoint means unsupported, anything else is a failure
+    const pair = langs?.pairs.find((p) => p.from === src && p.to === TARGET);
+    if (pair && !pair.ready) return { result: null, status: "failed", from: src };
+    if (langs && !pair) return { result: null, status: "unsupported", from: src };
+    return { result: null, status: "failed", from: src };
+  }
+
+  const key = cacheKey({ engine: ENGINE, engineVersion: ENGINE_VERSION, modelVersion, from: src, to: TARGET, text: trimmed });
+  try {
+    const hit = await prisma.translationCache.findUnique({ where: { key }, select: { result: true } });
+    if (hit) {
+      stats.cacheHits++;
+      return { result: hit.result, status: "cache", from: src };
+    }
+  } catch {
+    // cache read failure must not break translation
+  }
+
+  const raw = await requestOnce(trimmed.slice(0, MAX_TEXT), src);
+  if (raw.code === "ok" && raw.result) {
+    try {
+      await prisma.translationCache.create({
+        data: {
+          key,
+          engine: ENGINE,
+          engineVersion: ENGINE_VERSION,
+          modelVersion,
+          sourceLang: src,
+          targetLang: TARGET,
+          sourceHash: sourceHash(trimmed),
+          result: raw.result,
+        },
+      }).catch(() => null);
+    } catch {
+      // cache write failure must not break translation
+    }
+    stats.ok++;
+    return { result: raw.result, status: "ok", from: src };
+  }
+  return { result: null, status: raw.code === "unsupported" ? "unsupported" : "failed", from: src };
+}
+
+// translate a list of { text, from } items; results are order-aligned.
+// Identical (text, from) pairs are translated once.
+export async function translateMany(
+  items: { text: string; from: string }[],
+): Promise<(string | null)[]> {
+  const results: (string | null)[] = new Array(items.length).fill(null);
+  const byKey = new Map<string, number[]>();
+  items.forEach((item, i) => {
+    const k = `${(item.from ?? "").toLowerCase()}\u0000${(item.text ?? "").trim()}`;
+    const bucket = byKey.get(k);
+    if (bucket) bucket.push(i);
+    else byKey.set(k, [i]);
+  });
+
+  const queue = [...byKey.entries()];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < queue.length) {
+      const idx = cursor++;
+      const [k, targets] = queue[idx];
+      const sep = k.indexOf("\u0000");
+      const from = k.slice(0, sep);
+      const text = k.slice(sep + 1);
+      const out = await translateOne(text, from);
+      for (const t of targets) results[t] = out.result;
+    }
+  };
+  const lanes = Math.min(MAX_CONCURRENCY, queue.length);
+  await Promise.all(Array.from({ length: lanes }, () => worker()));
+  return results;
+}
+
+// Batch helper kept for existing callers: translate N same-language lines,
+// returns order-aligned results (null where translation failed).
+export async function batchRequestLines(lines: string[], from: string): Promise<(string | null)[]> {
+  return translateMany(lines.map((t) => ({ text: t, from })));
+}
+
+// dedup -> map helper for title-like fields
+export async function translateTitles(titles: string[], from: string): Promise<Map<string, string | null>> {
+  const unique = [...new Set(titles.map((t) => (t ?? "").trim()).filter(Boolean))];
+  const out = await translateMany(unique.map((t) => ({ text: t, from })));
+  const map = new Map<string, string | null>();
+  unique.forEach((t, i) => map.set(t, out[i]));
+  return map;
+}
+
+export async function translateTitle(raw: string, from: string): Promise<string | null> {
+  const m = await translateTitles([raw], from);
+  return m.get((raw ?? "").trim()) ?? null;
+}
+
+export async function translateText(text: string, from: string): Promise<string | null> {
+  const out = await translateMany([{ text, from }]);
+  return out[0] ?? null;
+}
+
+// remove cached results for these source texts + language, so the next pass
+// produces a genuinely fresh translation (used by admin force-retranslate)
+export async function invalidateTranslations(texts: string[], from: string): Promise<number> {
+  const hashes = texts.map((t) => (t ?? "").trim()).filter(Boolean).map((t) => sourceHash(t));
+  if (!hashes.length) return 0;
+  try {
+    const rows = await prisma.translationCache.findMany({
+      where: { sourceLang: from.toLowerCase(), targetLang: TARGET, sourceHash: { in: hashes } },
+      select: { id: true },
+    });
+    if (!rows.length) return 0;
+    const res = await prisma.translationCache.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
+    return res.count;
+  } catch {
+    return 0;
+  }
+}
+
+export async function cacheStats(): Promise<{ entries: number; byModelVersion: { modelVersion: string; count: number }[] }> {
+  const [entries, grouped] = await Promise.all([
+    prisma.translationCache.count(),
+    prisma.translationCache.groupBy({ by: ["modelVersion"], _count: { _all: true } }),
+  ]);
+  return {
+    entries,
+    byModelVersion: grouped.map((g) => ({ modelVersion: g.modelVersion, count: g._count._all })),
+  };
+}
+
+// aggregate diagnostics for the admin dashboard (never includes secrets)
+export async function translationDiagnostics() {
+  const langs = await serviceLanguages(true);
+  const cache = await cacheStats().catch(() => ({ entries: 0, byModelVersion: [] }));
+  const statsNow = translationStats();
+  return {
+    engine: langs?.engine ?? ENGINE,
+    engineVersion: langs?.engineVersion ?? ENGINE_VERSION,
+    serviceUrl: SERVICE_URL || "(not configured)",
+    configured: translationEnabled(),
+    target: TARGET,
+    phase: langs?.phase ?? null,
+    pairs: langs?.pairs ?? [],
+    cache,
+    lastSuccessAt: statsNow.lastSuccessAt,
+    lastFailureAt: statsNow.lastFailureAt,
+    lastError: statsNow.lastError,
+  };
 }

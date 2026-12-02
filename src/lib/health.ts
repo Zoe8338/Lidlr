@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { prisma } from "./db";
 import { emailConfigured } from "./mail";
-import { translationEnabled } from "./translate";
+import { translationEnabled, serviceUrl, serviceLanguages } from "./translate";
 import { readJobStatus, JOB_STALE_MS } from "./jobs";
 
 export type HealthState = "ok" | "warn" | "fail" | "unknown";
@@ -123,33 +123,33 @@ async function storageCheck(): Promise<HealthCheck> {
 }
 
 async function translateCheck(): Promise<HealthCheck> {
+  const label = "Translation service (Bergamot)";
   if (!translationEnabled()) {
-    return { key: "translate", label: "Translation sidecar", state: "unknown", detail: "not configured (set AUTO_TRANSLATE=1 and LIBRETRANSLATE_URL)" };
+    return { key: "translate", label, state: "unknown", detail: "not configured (set AUTO_TRANSLATE=1 and TRANSLATION_SERVICE_URL)" };
   }
-  const base = (process.env.LIBRETRANSLATE_URL || "").trim().replace(/\/$/, "");
-  let lastErr: unknown = null;
-  // Docker's embedded DNS answers EAI_AGAIN for a few seconds after a
-  // compose up — retry once so a container that is merely still settling
-  // doesn't render as a hard failure. Keep the total probe short: the
-  // Overview loads this endpoint in the background while the page shows
-  // spinner placeholders.
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const r = await fetch(`${base}/translate`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ q: "test", source: "auto", target: process.env.TRANSLATE_TARGET || "en", format: "text" }),
-        signal: AbortSignal.timeout(2500),
-      });
-      if (r.ok) return { key: "translate", label: "Translation sidecar", state: "ok", detail: `answered a test request (${base})` };
-      if (r.status === 503) return { key: "translate", label: "Translation sidecar", state: "warn", detail: `reachable but still loading models (HTTP 503) — retry in a few minutes` };
-      return { key: "translate", label: "Translation sidecar", state: "fail", detail: `HTTP ${r.status} from ${base}` };
-    } catch (e) {
-      lastErr = e;
-      if (attempt < 1) await new Promise((res) => setTimeout(res, 500));
-    }
+  const base = serviceUrl();
+  // The languages endpoint aggregates /health + /v1/languages from the
+  // sidecar: it distinguishes service availability (port answers) from model
+  // readiness (required pairs actually loaded), and reports unavailable
+  // pairs instead of guessing.
+  const info = await serviceLanguages(true);
+  if (!info) {
+    return { key: "translate", label, state: "fail", detail: `${base} unreachable — is the lidlr-translate container up?` };
   }
-  return { key: "translate", label: "Translation sidecar", state: "fail", detail: `${fetchErrText(lastErr)} — ${base} unreachable after retries; is the lidlr-translate container up?` };
+  const phase = info.phase;
+  const ready = info.pairs.filter((p) => p.ready);
+  const missing = info.pairs.filter((p) => !p.ready).map((p) => `${p.from}-${p.to}`);
+  if (!info.pairs.length) {
+    return { key: "translate", label, state: "fail", detail: `service answers but no language pair is loaded (phase: ${phase ?? "unknown"})` };
+  }
+  if (phase && phase !== "ready") {
+    return { key: "translate", label, state: "warn", detail: `service ${phase} — models loading/downloading, ${ready.length} pair(s) ready so far` };
+  }
+  if (missing.length) {
+    return { key: "translate", label, state: "warn", detail: `required language pair(s) unavailable: ${missing.join(", ")}` };
+  }
+  const engine = `${info.engine} ${info.engineVersion}`;
+  return { key: "translate", label, state: "ok", detail: `fully operational — ${engine}, ${ready.length} pair(s) ready` };
 }
 
 async function mailCheck(): Promise<HealthCheck> {

@@ -286,11 +286,14 @@ async function Jobs({ page }: { page: number }) {
         <input type="hidden" name="job" value="titles" />
         <strong>Translate everything</strong>
         <span className="meta">
-          Fills every missing English text: product titles, descriptions, spec
+          Fills every missing English text with the self-hosted Bergamot engine
+          (Mozilla Firefox Translations): product titles, descriptions, spec
           tables, price-table stock + promo texts, and leaflet-offer titles.
-          Idempotent — only untranslated rows are touched. Optionally scope the
-          pass to one storefront country or one source language; leave both on
-          “all” to cover everything.
+          Each text is translated from its own source language; unsupported
+          language pairs are reported and left untranslated. Idempotent — only
+          untranslated or stale rows are touched, manual edits are never
+          overwritten. Scope it to one storefront country OR one source
+          language; leave both on “all” to cover everything.
         </span>
         <select name="tcc" defaultValue="ALL" className="input">
           <option value="ALL">All countries</option>
@@ -304,6 +307,7 @@ async function Jobs({ page }: { page: number }) {
             <option key={l.code} value={l.code}>{l.label}</option>
           ))}
         </select>
+        <span className="meta">Country and language are mutually exclusive — pick one or leave both on “all”.</span>
         {limitInput("limit (default 500)")}
         <button className="button" type="submit">Run translation pass</button>
       </form>
@@ -914,9 +918,13 @@ async function Products({ q, filter, page, keep, drop }: { q: string; filter: st
                 <input type="checkbox" name="removed" defaultChecked={p.removed} />
                 mark as removed (hides it from the catalog without deleting history)
               </label>
+              <label className="check">
+                <input type="checkbox" name="replaceManual" />
+                replace manually edited translations (leave unticked to keep them)
+              </label>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <button className="button" type="submit">Save fields</button>
-                <button className="button ghost" type="submit" formAction={adminRetranslateProduct}>Force re-translate now</button>
+                <button className="button ghost" type="submit" formAction={adminRetranslateProduct}>Force re-translate now (background job)</button>
                 <button className="button ghost" type="submit" formAction={adminResetTranslations}>Clear translations (re-translate later)</button>
                 <button className="button ghost" type="submit" formAction={adminRefetchDetails}>Re-fetch description + manuals from Lidl</button>
               </div>
@@ -1439,6 +1447,41 @@ function fmtBytes(n: number): string {
   return `${(n / 1024).toFixed(0)} KB`;
 }
 
+// Bergamot translation-service diagnostics: engine + model versions,
+// supported pairs, cache statistics and last success/failure. Derived from
+// the sidecar's public endpoints + the local TranslationCache — no secrets.
+async function TranslationDiagnostics() {
+  const { translationDiagnostics } = await import("@/lib/translate");
+  const d = await translationDiagnostics();
+  const fmt = (t: Date | null) => (t ? fmtDate(t) : "never");
+  const rows: [string, string][] = [
+    ["Engine", `${d.engine} ${d.engineVersion}`],
+    ["Service URL (internal)", d.serviceUrl],
+    ["Auto-translation", d.configured ? "enabled" : "disabled"],
+    ["Target language", d.target],
+    ["Service state", d.phase ?? "unknown"],
+    ["Model storage", d.pairs.length ? `${d.pairs.length} pair(s) downloaded on the models volume` : "no models downloaded"],
+    ["Model versions", [...new Set(d.pairs.map((p) => `${p.from}-${p.to}: ${p.modelVersion}`))].join(", ") || "none"],
+    ["Supported language pairs", d.pairs.map((p) => `${p.from}-${p.to}${p.ready ? "" : " (not ready)"}`).join(", ") || "none loaded"],
+    ["Translation cache", `${d.cache.entries} entries`],
+    ["Last successful translation", fmt(d.lastSuccessAt)],
+    ["Last translation failure", d.lastError ? `${fmt(d.lastFailureAt)} — ${d.lastError}` : "never"],
+  ];
+  return (
+    <>
+      <h2 style={{ marginTop: 24 }}>Translation engine</h2>
+      <div className="card" style={{ padding: 14, display: "grid", gap: 6, maxWidth: 640 }}>
+        {rows.map(([k, v]) => (
+          <div key={k} style={{ display: "flex", gap: 12, justifyContent: "space-between", flexWrap: "wrap" }}>
+            <span className="meta">{k}</span>
+            <code style={{ textAlign: "right" }}>{v}</code>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
 async function System() {
   const dataDirPath = path.resolve(process.env.DATA_DIR || "data");
   const rawDb = process.env.DATABASE_URL || "";
@@ -1469,7 +1512,7 @@ async function System() {
     ["Max PDF size (uploads/links)", `${process.env.LEAFLET_MAX_PDF_MB || 60} MB`],
     ["Translation target language", process.env.TRANSLATE_TARGET || "en"],
     ["Auto-translate enabled", process.env.AUTO_TRANSLATE === "1" ? "yes" : "no"],
-    ["Translation sidecar", process.env.LIBRETRANSLATE_URL ? "configured" : "not configured"],
+    ["Translation service", process.env.TRANSLATION_SERVICE_URL ? "configured" : "not configured"],
     ["Email provider", process.env.SMTP_HOST ? "SMTP" : process.env.RESEND_API_KEY ? "Resend" : "not configured"],
     ["Scheduler", process.env.SCHEDULER_DISABLED === "1" ? "disabled" : "enabled"],
     ["Data directory", dataDirPath],
@@ -1486,6 +1529,7 @@ async function System() {
           </div>
         ))}
       </div>
+      <TranslationDiagnostics />
       <h2 style={{ marginTop: 24 }}>Database</h2>
       <div className="card" style={{ padding: 14, display: "grid", gap: 8, maxWidth: 560 }}>
         <div className="meta">size on disk: {dbSize ?? "unknown"}</div>

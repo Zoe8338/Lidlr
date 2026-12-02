@@ -210,6 +210,23 @@ model Product {
   descriptionEn String?
   specs         String?
   specsEn       String?
+  // source-language provenance (ISO 639-1 codes derived from Country.locale):
+  // which language the stored original text is in. Title, description and
+  // specs are captured from different storefronts and can differ.
+  titleLanguage       String?
+  descriptionLanguage String?
+  specsLanguage       String?
+  // sha256 of the source text each English value was derived from — lets
+  // stale automatic translations be detected without re-translating daily
+  titleSourceHash       String?
+  descriptionSourceHash String?
+  specsSourceHash       String?
+  // who produced the English value: "auto" (translation pass), "manual"
+  // (admin edit — never overwritten by automatic translation) or "source"
+  // (the source itself was already English, e.g. ParkPrice imports)
+  titleEnOrigin       String?
+  descriptionEnOrigin String?
+  specsEnOrigin       String?
   brandName     String?
   brandSlug     String?
   // canonical taxonomy links (brandName/brandSlug/category above stay as the
@@ -449,6 +466,28 @@ model CrawlRun {
   priceChanges Int       @default(0)
   errors       Int       @default(0)
   notes        String?
+}
+
+// Persistent translation cache for the Bergamot sidecar. The key covers the
+// full identity: engine + engine version + model version + language pair +
+// sha256(source text) — identical text in two languages never shares an entry,
+// and a model upgrade never reuses an older model's output. Only successful
+// translations are written; failures stay uncached so they are retried.
+model TranslationCache {
+  id            Int      @id @default(autoincrement())
+  key           String   @unique
+  engine        String
+  engineVersion String
+  modelVersion  String
+  sourceLang    String
+  targetLang    String
+  sourceHash    String
+  result        String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+
+  @@index([sourceLang, targetLang])
+  @@index([modelVersion])
 }
 
 // Durable record of every background job started from the admin dashboard.

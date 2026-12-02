@@ -1,180 +1,383 @@
-// The full translation pass ("Translate everything" in the admin dashboard):
-// product titles, descriptions, spec tables, price-table texts (stock status +
-// promo ribbons per listing) and leaflet-offer titles. Idempotent — only rows
-// with a NULL English value are touched, and identical source strings are
-// translated once and written back everywhere they occur.
+// The central translation pass ("Translate everything" in the admin dashboard
+// and the scheduled pass after crawls): product titles, descriptions, spec
+// tables, price-table texts (stock status + promo ribbons per listing) and
+// leaflet-offer titles — all through the language-aware Bergamot adapter with
+// the persistent TranslationCache.
+//
+// Every content type uses its own source language:
+//   title        -> Product.titleLanguage (set by the crawler)
+//   description  -> Product.descriptionLanguage (set by the manuals pass)
+//   specs        -> Product.specsLanguage
+//   stock/promo  -> the Listing's storefront country language
+//   offer titles -> the leaflet's country language
+//
+// Idempotent: rows whose English value is missing, or whose automatic
+// translation is stale (source text changed), are re-done; manual
+// ("manual") and English-source ("source") values are never touched.
+// Failed translations are never cached — originals are kept and retried.
 import { prisma } from "./db.ts";
-import { translateTitles, translateTitle, translateText, translationEnabled, sidecarError } from "./translate.ts";
+import type { Prisma } from "@prisma/client";
+import { translateSpecsJson } from "./specsTranslate.ts";
+import { translateMany, translateTitle, translationEnabled, translationStats, lastServiceError } from "./translate.ts";
+import { isEnglishLang, langForCountry, sourceHash, localeToLang } from "./langs.ts";
+import { COUNTRIES } from "./lidl/catalog.ts";
 
-const CHUNK = 80; // -> batches of 10 lines per request inside translate.ts
+const CHUNK = 40;
 
 export type TranslateAllSummary = {
+  productsFound: number;
   titles: { total: number; done: number };
   descriptions: { total: number; done: number };
   specs: { total: number; done: number };
   stockTexts: { done: number };
   promos: { done: number };
   offerTitles: { done: number };
+  cacheHits: number;
+  failed: number;
+  unsupportedLangs: number;
+  unknownLangs: number;
+  remaining: { titles: number; descriptions: number; specs: number };
 };
 
-async function batchShortTexts(
-  values: string[],
-  max: number,
-): Promise<Map<string, string | null>> {
-  const map = await translateTitles(values.slice(0, max));
-  return map;
-}
-
-export async function translateEverything(opts: { max?: number; countries?: string[]; log?: (s: string) => void; shouldStop?: () => boolean } = {}): Promise<TranslateAllSummary> {
-  const log = opts.log ?? ((s: string) => console.log(`[translate-all] ${s}`));
-  const cap = opts.max ?? Number(process.env.TRANSLATE_BACKFILL_PER_RUN || 500);
-  // optional scope: only touch products/listings/leaflets of these storefront
-  // country codes (empty/undefined = everything)
-  const countries = opts.countries?.map((c) => c.trim().toUpperCase()).filter(Boolean) ?? [];
-  const productScope = countries.length ? { listings: { some: { countryCode: { in: countries } } } } : {};
-  const summary: TranslateAllSummary = {
+function emptySummary(): TranslateAllSummary {
+  return {
+    productsFound: 0,
     titles: { total: 0, done: 0 },
     descriptions: { total: 0, done: 0 },
     specs: { total: 0, done: 0 },
     stockTexts: { done: 0 },
     promos: { done: 0 },
     offerTitles: { done: 0 },
+    cacheHits: 0,
+    failed: 0,
+    unsupportedLangs: 0,
+    unknownLangs: 0,
+    remaining: { titles: 0, descriptions: 0, specs: 0 },
   };
+}
+
+// Legacy rows have no titleLanguage — resolve it from the storefronts the
+// product was crawled in (majority vote over Country.locale). Records that
+// cannot be resolved stay unknown and are counted, never guessed at.
+async function backfillTitleLanguages(productScope: object, limit: number): Promise<{ resolved: number; unknown: number }> {
+  const pending = await prisma.product.findMany({
+    where: { titleEn: null, titleLanguage: null, ...productScope },
+    select: { erpNumber: true, listings: { select: { countryCode: true } } },
+    take: limit,
+    orderBy: { lastSeen: "desc" },
+  });
+  let resolved = 0;
+  let unknown = 0;
+  for (const p of pending) {
+    const counts = new Map<string, number>();
+    for (const l of p.listings) {
+      const lang = langForCountry(l.countryCode);
+      if (lang) counts.set(lang, (counts.get(lang) ?? 0) + 1);
+    }
+    if (!counts.size) {
+      unknown++;
+      continue;
+    }
+    const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    if (sorted.length > 1 && sorted[0][1] === sorted[1][1]) {
+      // no clear majority — leave unresolved rather than guess
+      unknown++;
+      continue;
+    }
+    await prisma.product.update({ where: { erpNumber: p.erpNumber }, data: { titleLanguage: sorted[0][0] } }).catch(() => null);
+    resolved++;
+  }
+  return { resolved, unknown };
+}
+
+export async function translateEverything(
+  opts: {
+    max?: number;
+    countries?: string[];
+    languages?: string[];
+    log?: (s: string) => void;
+    shouldStop?: () => boolean;
+  } = {},
+): Promise<TranslateAllSummary> {
+  const log = opts.log ?? ((s: string) => console.log(`[translate-all] ${s}`));
+  const cap = opts.max ?? Number(process.env.TRANSLATE_BACKFILL_PER_RUN || 500);
+  const countries = opts.countries?.map((c) => c.trim().toUpperCase()).filter(Boolean) ?? [];
+  const languages = opts.languages?.map((l) => l.trim().toLowerCase()).filter(Boolean) ?? [];
+  // language scope expands to every enabled storefront using it; country scope
+  // is used as-is (the admin action enforces that only one scope kind is set)
+  const scopeCountries = countries.length
+    ? countries
+    : languages.length
+      ? COUNTRIES.filter((c) => c.enabled && languages.includes(localeToLang(c.locale))).map((c) => c.code)
+      : [];
+  const productScope = scopeCountries.length ? { listings: { some: { countryCode: { in: scopeCountries } } } } : {};
+  const listingScope = scopeCountries.length ? { countryCode: { in: scopeCountries } } : {};
+
+  const summary = emptySummary();
+  const statsBefore = translationStats();
   if (!translationEnabled()) {
-    log("translation is disabled (AUTO_TRANSLATE / LIBRETRANSLATE_URL) — nothing done.");
+    log("translation is disabled (AUTO_TRANSLATE / TRANSLATION_SERVICE_URL) — nothing done.");
     return summary;
   }
 
-  // probe the sidecar once with a tiny real request: if it does not answer,
+  // probe the service once with a tiny real request: if it does not answer,
   // every batch below would fail silently and the run would waste 15+ minutes
   // producing zeros
-  const probe = await translateTitle("Batterien nicht im Lieferumfang enthalten");
+  const probe = await translateTitle("Batterien nicht im Lieferumfang enthalten", "de");
   if (!probe) {
-    log(`Sidecar did not answer a test request — nothing was translated. ${sidecarError() ?? ""}`.trim());
-    log("Check the Translation sidecar health tile on the Overview tab, `docker ps | grep lidlr-translate` and `docker logs --tail 50 lidlr-translate`. On first start the sidecar downloads its models for a few minutes and fails until done.");
+    log(`Translation service did not answer a test request — nothing was translated. ${lastServiceError() ?? ""}`.trim());
+    log("Check the Translation service health tile on the Overview tab, `docker ps | grep lidlr-translate` and `docker logs --tail 50 lidlr-translate`. On first start the service downloads its models for a few minutes and is not ready until done.");
     return summary;
   }
 
-  // --- 1. product titles -----------------------------------------------------
-  const titleTotal = await prisma.product.count({ where: { titleEn: null, ...productScope } });
-  summary.titles.total = titleTotal;
-  if (titleTotal) {
-    const take = Math.min(titleTotal, cap);
-    log(`titles: ${take}/${titleTotal} to translate${countries.length ? ` (countries: ${countries.join(", ")})` : ""}`);
-    const products = await prisma.product.findMany({
-      where: { titleEn: null, ...productScope },
-      select: { erpNumber: true, title: true },
-      orderBy: { lastSeen: "desc" },
-      take,
-    });
-    for (let i = 0; i < products.length; i += CHUNK) {
+  // --- 0. legacy language backfill -------------------------------------------
+  const langs = await backfillTitleLanguages(productScope, Math.max(cap, 200));
+  summary.unknownLangs += langs.unknown;
+  if (langs.resolved) log(`resolved missing source languages for ${langs.resolved} products from their storefronts`);
+  if (langs.unknown) log(`${langs.unknown} products have an unknown source language — left untranslated (no language guessed).`);
+
+  // --- 1. product titles ------------------------------------------------------
+  // includes stale automatic translations (source text changed since they
+  // were written); manual/source values are never touched
+  const titleCandidates = await prisma.product.findMany({
+    where: {
+      title: { not: "" },
+      OR: [{ titleEn: null }, { titleEnOrigin: "auto" }],
+      ...productScope,
+    },
+    select: { erpNumber: true, title: true, titleEn: true, titleEnOrigin: true, titleLanguage: true, titleSourceHash: true },
+    orderBy: { lastSeen: "desc" },
+  });
+  summary.productsFound = titleCandidates.length;
+  const titleStale = titleCandidates.filter(
+    (p) => p.titleEn && p.titleEnOrigin === "auto" && p.titleSourceHash !== sourceHash(p.title),
+  );
+  const titleTodo = titleCandidates
+    .filter((p) => !p.titleEn || (p.titleEnOrigin === "auto" && p.titleSourceHash !== sourceHash(p.title)))
+    .filter((p) => p.titleLanguage);
+  summary.titles.total = titleTodo.length;
+  summary.unsupportedLangs += titleCandidates.filter((p) => !p.titleEn && !p.titleLanguage).length;
+  if (titleTodo.length) {
+    const take = titleTodo.slice(0, cap);
+    log(
+      `titles: ${take.length} to translate` +
+        (titleStale.length ? ` (${titleStale.length} stale automatic ones re-done)` : "") +
+        (scopeCountries.length ? ` (countries: ${scopeCountries.join(", ")})` : ""),
+    );
+    for (let i = 0; i < take.length; i += CHUNK) {
       if (opts.shouldStop?.()) return summary;
-      const chunk = products.slice(i, i + CHUNK);
-      const map = await translateTitles(chunk.map((p) => p.title));
-      for (const p of chunk) {
-        const en = map.get(p.title.trim());
-        if (!en) continue;
-        await prisma.product.update({ where: { erpNumber: p.erpNumber }, data: { titleEn: en } }).catch(() => null);
+      const chunk = take.slice(i, i + CHUNK);
+      const out = await translateMany(chunk.map((p) => ({ text: p.title, from: p.titleLanguage! })));
+      for (let k = 0; k < chunk.length; k++) {
+        const en = out[k];
+        const p = chunk[k];
+        if (!en) {
+          summary.failed++;
+          continue;
+        }
+        if (en === p.titleEn) continue;
+        await prisma.product
+          .update({
+            where: { erpNumber: p.erpNumber },
+            data: { titleEn: en, titleEnOrigin: "auto", titleSourceHash: sourceHash(p.title) },
+          })
+          .catch(() => null);
         summary.titles.done++;
       }
-      if (i + CHUNK < products.length) await new Promise((r) => setTimeout(r, 1500));
+      if (i + CHUNK < take.length) await new Promise((r) => setTimeout(r, 400));
     }
   }
 
-  // --- 2. descriptions + spec tables ------------------------------------------
-  const descTotal = await prisma.product.count({ where: { description: { not: null }, descriptionEn: null, ...productScope } });
-  summary.descriptions.total = descTotal;
-  if (descTotal) {
-    const take = Math.min(descTotal, Math.max(50, Math.floor(cap / 2)));
-    log(`descriptions: ${take}/${descTotal} to translate`);
-    const products = await prisma.product.findMany({
-      where: { description: { not: null }, descriptionEn: null, ...productScope },
-      select: { erpNumber: true, description: true },
-      orderBy: { lastSeen: "desc" },
-      take,
-    });
-    for (const p of products) {
-      const en = await translateText(p.description!);
-      if (!en) continue;
-      await prisma.product.update({ where: { erpNumber: p.erpNumber }, data: { descriptionEn: en } }).catch(() => null);
+  // --- 2. descriptions ---------------------------------------------------------
+  const descCandidates = await prisma.product.findMany({
+    where: {
+      description: { not: null },
+      OR: [{ descriptionEn: null }, { descriptionEnOrigin: "auto" }],
+      ...productScope,
+    },
+    select: { erpNumber: true, description: true, descriptionEn: true, descriptionEnOrigin: true, descriptionLanguage: true, descriptionSourceHash: true },
+    orderBy: { lastSeen: "desc" },
+  });
+  const descTodo = descCandidates
+    .filter((p) => !p.descriptionEn || (p.descriptionEnOrigin === "auto" && p.descriptionSourceHash !== sourceHash(p.description!)))
+    .filter((p) => p.descriptionLanguage);
+  summary.descriptions.total = descTodo.length;
+  summary.unknownLangs += descCandidates.filter((p) => p.description && !p.descriptionEn && !p.descriptionLanguage).length;
+  if (descTodo.length) {
+    const take = descTodo.slice(0, Math.max(50, Math.floor(cap / 2)));
+    log(`descriptions: ${take.length}/${descTodo.length} to translate`);
+    for (const p of take) {
+      if (opts.shouldStop?.()) return summary;
+      const en = (await translateMany([{ text: p.description!, from: p.descriptionLanguage! }]))[0];
+      if (!en) {
+        summary.failed++;
+        continue;
+      }
+      if (en === p.descriptionEn) continue;
+      await prisma.product
+        .update({
+          where: { erpNumber: p.erpNumber },
+          data: { descriptionEn: en.slice(0, 1500), descriptionEnOrigin: "auto", descriptionSourceHash: sourceHash(p.description!) },
+        })
+        .catch(() => null);
       summary.descriptions.done++;
+      await new Promise((r) => setTimeout(r, 150));
     }
   }
-  const specsTotal = await prisma.product.count({ where: { specs: { not: null }, specsEn: null, ...productScope } });
-  summary.specs.total = specsTotal;
-  if (specsTotal) {
-    const take = Math.min(specsTotal, Math.max(50, Math.floor(cap / 2)));
-    log(`spec tables: ${take}/${specsTotal} to translate`);
-    const products = await prisma.product.findMany({
-      where: { specs: { not: null }, specsEn: null, ...productScope },
-      select: { erpNumber: true, specs: true },
-      orderBy: { lastSeen: "desc" },
-      take,
-    });
-    for (const p of products) {
-      const en = await translateText(p.specs!);
-      if (!en) continue;
-      await prisma.product.update({ where: { erpNumber: p.erpNumber }, data: { specsEn: en } }).catch(() => null);
+
+  // --- 3. spec tables (JSON-aware: key/value pairs, numbers/units untouched) ----
+  const specsCandidates = await prisma.product.findMany({
+    where: {
+      specs: { not: null },
+      OR: [{ specsEn: null }, { specsEnOrigin: "auto" }],
+      ...productScope,
+    },
+    select: { erpNumber: true, specs: true, specsEn: true, specsEnOrigin: true, specsLanguage: true, specsSourceHash: true },
+    orderBy: { lastSeen: "desc" },
+  });
+  const specsTodo = specsCandidates
+    .filter((p) => !p.specsEn || (p.specsEnOrigin === "auto" && p.specsSourceHash !== sourceHash(p.specs!)))
+    .filter((p) => p.specsLanguage);
+  summary.specs.total = specsTodo.length;
+  summary.unknownLangs += specsCandidates.filter((p) => p.specs && !p.specsEn && !p.specsLanguage).length;
+  if (specsTodo.length) {
+    const take = specsTodo.slice(0, Math.max(50, Math.floor(cap / 2)));
+    log(`spec tables: ${take.length}/${specsTodo.length} to translate`);
+    for (const p of take) {
+      if (opts.shouldStop?.()) return summary;
+      const en = await translateSpecsJson(p.specs!, p.specsLanguage!);
+      if (!en) {
+        summary.failed++;
+        continue;
+      }
+      if (en === p.specsEn) continue;
+      await prisma.product
+        .update({
+          where: { erpNumber: p.erpNumber },
+          data: { specsEn: en, specsEnOrigin: "auto", specsSourceHash: sourceHash(p.specs!) },
+        })
+        .catch(() => null);
       summary.specs.done++;
+      await new Promise((r) => setTimeout(r, 150));
     }
   }
 
-  // --- 3. price-table texts: stock status + promo ribbons ---------------------
-  // distinct source strings, each translated once, written back to every row
-  for (const [field, enField, bucket] of [
-    ["stockText", "stockTextEn", summary.stockTexts],
-    ["promo", "promoEn", summary.promos],
-  ] as const) {
+  // --- 4. price-table texts: stock status + promo ribbons ----------------------
+  // distinct (text, country) pairs — the same string in two countries may be
+  // two languages and must never share a cache entry
+  const listingFieldDefs = [
+    { field: "stockText", enField: "stockTextEn", bucket: summary.stockTexts },
+    { field: "promo", enField: "promoEn", bucket: summary.promos },
+  ] as const;
+  for (const { field, enField, bucket } of listingFieldDefs) {
+    const where: Prisma.ListingWhereInput =
+      field === "stockText"
+        ? { stockText: { not: null }, stockTextEn: null, ...listingScope }
+        : { promo: { not: null }, promoEn: null, ...listingScope };
     const rows = await prisma.listing.findMany({
-      where: {
-        [field]: { not: null },
-        [enField]: null,
-        ...(countries.length ? { countryCode: { in: countries } } : {}),
-      },
-      select: { [field]: true },
-      distinct: [field],
+      where,
+      select: field === "stockText" ? { stockText: true, countryCode: true } : { promo: true, countryCode: true },
+      distinct: [field, "countryCode"],
     });
-    const values = rows.map((r) => (r as unknown as Record<string, string | null>)[field]!).filter((v) => v.trim());
-    if (!values.length) continue;
-    log(`${field}: ${values.length} distinct untranslated values`);
-    const map = await batchShortTexts(values, 400);
-    for (const [src, en] of map) {
-      if (!en) continue;
-      await prisma.listing.updateMany({ where: { [field]: src }, data: { [enField]: en } });
-      bucket.done += 1;
+    const items = rows
+      .map((r) => ({
+        value: ((r as unknown as Record<string, string | null>)[field] ?? "").trim(),
+        countryCode: r.countryCode,
+      }))
+      .filter((r) => r.value);
+    if (!items.length) continue;
+    const translatable = items.filter((r) => {
+      const lang = langForCountry(r.countryCode);
+      return lang && !isEnglishLang(lang);
+    });
+    summary.unsupportedLangs += items.length - translatable.length;
+    if (!translatable.length) continue;
+    log(`${field}: ${translatable.length} distinct untranslated (value, country) pairs`);
+    const out = await translateMany(
+      translatable.map((r) => ({ text: r.value, from: langForCountry(r.countryCode)! })),
+    );
+    for (let i = 0; i < translatable.length; i++) {
+      const en = out[i];
+      if (!en) {
+        summary.failed++;
+        continue;
+      }
+      const src = translatable[i].value;
+      const where: Prisma.ListingWhereInput =
+        field === "stockText"
+          ? { stockText: src, countryCode: translatable[i].countryCode, stockTextEn: null }
+          : { promo: src, countryCode: translatable[i].countryCode, promoEn: null };
+      const data: Prisma.ListingUpdateManyMutationInput =
+        field === "stockText" ? { stockTextEn: en } : { promoEn: en };
+      const updated = await prisma.listing.updateMany({ where, data }).catch(() => null);
+      if (updated && updated.count) bucket.done += 1;
     }
   }
 
-  // --- 4. leaflet-offer titles (current + upcoming leaflets) -------------------
+  // --- 5. leaflet-offer titles (current + upcoming leaflets) --------------------
   const now = new Date();
   const offerRows = await prisma.leafletOffer.findMany({
     where: {
       titleEn: null,
       leaflet: {
         OR: [{ validUntil: { gte: now } }, { validUntil: null }],
-        ...(countries.length ? { countryCode: { in: countries } } : {}),
+        ...listingScope,
       },
     },
-    select: { title: true },
-    distinct: ["title"],
+    select: { title: true, leaflet: { select: { countryCode: true } } },
+    distinct: ["title", "leafletId"],
   });
-  const offerValues = offerRows.map((r) => r.title).filter((v) => v.trim()).slice(0, cap);
-  if (offerValues.length) {
-    log(`leaflet offers: ${offerValues.length} distinct untranslated titles`);
-    const map = await batchShortTexts(offerValues, offerValues.length);
-    for (const [src, en] of map) {
-      if (!en) continue;
-      await prisma.leafletOffer.updateMany({ where: { title: src }, data: { titleEn: en } });
-      summary.offerTitles.done += 1;
+  const offerItems = offerRows
+    .map((r) => ({ value: r.title.trim(), countryCode: r.leaflet.countryCode }))
+    .filter((r) => r.value);
+  const offerTranslatable = offerItems.filter((r) => {
+    const lang = langForCountry(r.countryCode);
+    return lang && !isEnglishLang(lang);
+  });
+  summary.unsupportedLangs += offerItems.length - offerTranslatable.length;
+  if (offerTranslatable.length) {
+    const take = offerTranslatable.slice(0, cap);
+    log(`leaflet offers: ${take.length} distinct untranslated titles`);
+    const out = await translateMany(
+      take.map((r) => ({ text: r.value, from: langForCountry(r.countryCode)! })),
+    );
+    for (let i = 0; i < take.length; i++) {
+      const en = out[i];
+      if (!en) {
+        summary.failed++;
+        continue;
+      }
+      const updated = await prisma.leafletOffer
+        .updateMany({
+          where: { title: take[i].value, titleEn: null, leaflet: { countryCode: take[i].countryCode } },
+          data: { titleEn: en },
+        })
+        .catch(() => null);
+      if (updated && updated.count) summary.offerTitles.done += 1;
     }
   }
+
+  // --- 6. counters ---------------------------------------------------------------
+  const statsAfter = translationStats();
+  summary.cacheHits = Math.max(0, statsAfter.cacheHits - statsBefore.cacheHits);
+  summary.failed = Math.max(summary.failed, statsAfter.failures - statsBefore.failures);
+  summary.unsupportedLangs = Math.max(summary.unsupportedLangs, statsAfter.unsupported - statsBefore.unsupported);
+  summary.remaining.titles = await prisma.product.count({
+    where: { titleEn: null, title: { not: "" }, ...productScope },
+  });
+  summary.remaining.descriptions = await prisma.product.count({
+    where: { description: { not: null }, descriptionEn: null, ...productScope },
+  });
+  summary.remaining.specs = await prisma.product.count({
+    where: { specs: { not: null }, specsEn: null, ...productScope },
+  });
 
   if (
     summary.titles.total + summary.descriptions.total + summary.specs.total > 0 &&
     summary.titles.done + summary.descriptions.done + summary.specs.done === 0
   ) {
     log(
-      `WARNING: ${summary.titles.total + summary.descriptions.total + summary.specs.total} rows needed translation but none succeeded. Last sidecar error: ${sidecarError() ?? "unknown"}. Originals were kept and will be retried by the next pass.`,
+      `WARNING: ${summary.titles.total + summary.descriptions.total + summary.specs.total} rows needed translation but none succeeded. Last service error: ${lastServiceError() ?? "unknown"}. Originals were kept and will be retried by the next pass.`,
     );
   }
   return summary;

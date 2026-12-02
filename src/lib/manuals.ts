@@ -6,7 +6,8 @@ import { prisma } from "./db.ts";
 import { IMAGE_HOST_SUFFIXES, safeFetch } from "./net.ts";
 import { parseDetails, parseBreadcrumb } from "./lidl/details.ts";
 import { ingestSourcePath } from "./sourcecategories.ts";
-import { translateText, translateTitles, translationEnabled } from "./translate.ts";
+import { COUNTRIES } from "./lidl/catalog.ts";
+import { localeToLang, sourceHash } from "./langs.ts";
 
 const USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
 const DELAY_MS = Number(process.env.CRAWL_DELAY_MS || 400);
@@ -17,33 +18,36 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export type ParsedManual = { url: string; title: string; language: string | null };
 
-// Extract description + specs from an already-fetched product page, translate
-// them to English and store them on the product (ParkPrice-style detail block).
-export async function describeProduct(erpNumber: string, html: string): Promise<void> {
+// Extract description + specs from an already-fetched product page and store
+// them on the product (ParkPrice-style detail block). Source-language
+// provenance comes from the storefront the page was fetched from — the title
+// may have come from a different country, so the languages are tracked
+// separately. Translation is decoupled: the background pass fills the English
+// values later (manual edits there are protected via the origin metadata).
+export async function describeProduct(erpNumber: string, html: string, pageCountry: string | null): Promise<void> {
   const { description, specs } = parseDetails(html);
   if (!description && !specs?.length) return;
   const data: Record<string, unknown> = {};
-  if (description) data.description = description;
-  if (specs?.length) {
-    data.specs = JSON.stringify(specs);
-    if (translationEnabled()) {
-      const map = await translateTitles(specs.flatMap((s) => [s.k, s.v]));
-      const translated = specs.map((s) => ({
-        k: map.get(s.k) ?? s.k,
-        v: map.get(s.v) ?? s.v,
-      }));
-      if (translated.length) data.specsEn = JSON.stringify(translated);
-    }
+  if (description) {
+    data.description = description;
+    data.descriptionLanguage = pageCountry ? countryLang(pageCountry) : null;
+    data.descriptionSourceHash = sourceHash(description);
   }
-  if (description && translationEnabled()) {
-    const en = await translateText(description);
-    if (en && en !== description) data.descriptionEn = en.slice(0, 1500);
+  if (specs?.length) {
+    const json = JSON.stringify(specs);
+    data.specs = json;
+    data.specsLanguage = pageCountry ? countryLang(pageCountry) : null;
+    data.specsSourceHash = sourceHash(json);
   }
   try {
     await prisma.product.update({ where: { erpNumber }, data });
   } catch {
     // product may have been deleted mid-run — ignore
   }
+}
+
+function countryLang(countryCode: string): string {
+  return localeToLang(COUNTRIES.find((c) => c.code === countryCode)?.locale);
 }
 
 function decodeEntities(s: string): string {
@@ -265,7 +269,7 @@ export async function fetchManuals(
       if (found.length) break;
     }
     if (pageHtml && !product.description) 
-      await describeProduct(product.erpNumber, pageHtml);
+      await describeProduct(product.erpNumber, pageHtml, pageCountry);
     if (pageHtml && pageCountry) {
       // capture the category breadcrumb from the page we already fetched —
       // no extra request; failures never affect the manual run

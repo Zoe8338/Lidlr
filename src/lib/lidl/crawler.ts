@@ -6,6 +6,7 @@ import { getFxRates, type FxRates } from "../fx.ts";
 import { classifyProduct } from "../classify.ts";
 import { ensureBrandForSlug } from "../taxonomy.ts";
 import { ingestSourceCategory } from "../sourcecategories.ts";
+import { localeToLang, sourceHash } from "../langs.ts";
 
 const prisma = new PrismaClient();
 
@@ -99,9 +100,11 @@ async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: b
   const now = new Date();
   const brandId = await brandIdFor(brandSlug);
 
+  const lang = localeToLang(cc.locale);
+  const titleHash = sourceHash(item.title);
   const existingProduct = await prisma.product.findUnique({
     where: { erpNumber: item.erpNumber },
-    select: { titleEn: true, brandSource: true },
+    select: { titleEn: true, brandSource: true, titleLanguage: true, titleSourceHash: true, titleEnOrigin: true },
   });
   const productData = {
     title: item.title,
@@ -112,14 +115,32 @@ async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: b
     ...(item.images?.length ? { images: JSON.stringify(item.images.slice(0, 4)) } : {}),
   };
   // translation is decoupled from crawling: originals are stored here fast,
-  // the title-backfill pass translates them in its own scheduled pass
-  const titleEn = existingProduct?.titleEn ?? null;
+  // the background translation pass translates them in its own scheduled pass
+  //
+  // language provenance: the stored title is whatever this country's crawl
+  // last wrote, so titleLanguage always matches the stored title. If the
+  // source title or its language changed, an automatic ("auto") English
+  // translation is stale and dropped; manual ("manual") edits and
+  // English-source ("source", e.g. ParkPrice) values are preserved.
+  const sourceChanged =
+    existingProduct &&
+    (existingProduct.titleLanguage !== lang || existingProduct.titleSourceHash !== titleHash);
+  const preserveTitle =
+    existingProduct?.titleEnOrigin === "manual" || existingProduct?.titleEnOrigin === "source";
+  const titleEn = sourceChanged && !preserveTitle ? null : existingProduct?.titleEn ?? null;
+  const titleEnOrigin = sourceChanged && !preserveTitle ? null : existingProduct?.titleEnOrigin ?? null;
+
+  const titleProvenance = {
+    titleLanguage: lang,
+    titleSourceHash: titleHash,
+    ...(titleEn !== null ? { titleEn, titleEnOrigin } : { titleEn: null, titleEnOrigin: null }),
+  };
 
   await prisma.product.upsert({
     where: { erpNumber: item.erpNumber },
     update: {
       ...productData,
-      ...(titleEn ? { titleEn } : {}),
+      ...titleProvenance,
       // admin-corrected brands survive crawler updates
       ...(brandId && existingProduct?.brandSource !== "admin" ? { brandId, brandSource: "crawler" } : {}),
       ...(item.ians?.length ? { ians: JSON.stringify(item.ians) } : {}),
@@ -127,12 +148,12 @@ async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: b
     create: {
       erpNumber: item.erpNumber,
       ...productData,
+      ...titleProvenance,
       ...(brandId ? { brandId, brandSource: "crawler" } : {}),
       ...(item.ians?.length ? { ians: JSON.stringify(item.ians) } : {}),
       category: item.category,
       imageUrl: item.imageUrl,
       images: item.images?.length ? JSON.stringify(item.images.slice(0, 4)) : undefined,
-      ...(titleEn ? { titleEn } : {}),
     },
   });
 

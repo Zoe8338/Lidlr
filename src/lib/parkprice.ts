@@ -15,6 +15,7 @@ import { prisma } from "./db.ts";
 import { BRANDS } from "./lidl/catalog.ts";
 import { stripHtml } from "./lidl/details.ts";
 import { hostAllowed, IMAGE_HOST_SUFFIXES } from "./net.ts";
+import { sourceHash } from "./langs.ts";
 
 export type ParkPriceSummary = {
   urls: number;
@@ -364,8 +365,14 @@ export async function importParkPrice(
           data: {
             erpNumber: shellErp,
             title: englishTitle || shellErp,
-            titleEn: englishTitle ? englishTitle : null,
-            ...(englishDescription ? { descriptionEn: englishDescription, description: englishDescription } : {}),
+            // ParkPrice listings are English — mark the values as English-origin
+            // ("source") so the translation pass never re-translates them
+            ...(englishTitle
+              ? { titleEn: englishTitle, titleEnOrigin: "source", titleLanguage: "en", titleSourceHash: sourceHash(englishTitle) }
+              : {}),
+            ...(englishDescription
+              ? { descriptionEn: englishDescription, descriptionEnOrigin: "source", descriptionLanguage: "en", descriptionSourceHash: sourceHash(englishDescription), description: englishDescription }
+              : {}),
             imageUrl: img ?? images[0] ?? null,
             ...(images.length > (img ? 1 : 0) ? { images: JSON.stringify(images) } : {}),
             ...(category ? { category: category.slice(0, 120) } : {}),
@@ -395,10 +402,20 @@ export async function importParkPrice(
       select: { title: true, titleEn: true, imageUrl: true, images: true, description: true, descriptionEn: true, category: true },
     });
     const englishTitle = (title || "").trim();
-    if (englishTitle && !p?.titleEn) changes.titleEn = englishTitle;
+    if (englishTitle && !p?.titleEn) {
+      changes.titleEn = englishTitle;
+      changes.titleEnOrigin = "source";
+      changes.titleLanguage = "en";
+      changes.titleSourceHash = sourceHash(englishTitle);
+    }
     if (englishTitle && !p?.title) changes.title = englishTitle;
     if (img && !p?.imageUrl) changes.imageUrl = img;
-    if (englishDescription && !p?.descriptionEn) changes.descriptionEn = englishDescription;
+    if (englishDescription && !p?.descriptionEn) {
+      changes.descriptionEn = englishDescription;
+      changes.descriptionEnOrigin = "source";
+      changes.descriptionLanguage = "en";
+      changes.descriptionSourceHash = sourceHash(englishDescription);
+    }
     if (englishDescription && !p?.description) changes.description = englishDescription;
     if (category && !p?.category) changes.category = category.slice(0, 120);
     if (images.length && !p?.imageUrl) changes.imageUrl = images[0];
