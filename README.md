@@ -232,9 +232,13 @@ retried automatically by later passes, so nothing breaks. Model downloads are
 skipped on restarts.
 
 - `TRANSLATION_LANGS` in `.env` selects the loaded `xx-en` pairs (default:
-  `de,fr,nl,it,es,pt,pl,cs,hu,bg`); each resident pair costs roughly 60–200 MB
-  RAM. Note: `hr-en` exists only as a Nightly (unverified) model in Mozilla's
-  registry, so it is not loaded by default.
+  `de,fr,nl,it,es,pt,pl,cs,hu,bg`); each resident pair costs roughly
+  100–200 MB RAM with the default base-memory models. Note: `hr-en` exists
+  only as a Nightly (unverified) model in Mozilla's registry, so it is not
+  loaded by default. On a small server, trim the list to the pairs you
+  actually use, and/or set `TRANSLATION_ARCH=tiny` (~30 MB per pair, at some
+  quality cost). Models load one worker at a time at startup, so booting
+  never spikes past one model's memory.
 - CPU: one worker process per pair; `TRANSLATION_WORKERS` bounds how many
   translate concurrently. The app additionally caps in-flight requests with
   `TRANSLATION_MAX_CONCURRENCY`.

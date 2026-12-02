@@ -45,12 +45,21 @@ const REGISTRY_REVISION = process.env.TRANSLATION_MODEL_VERSION || "";
 const ENGINE = "bergamot";
 const ENGINE_VERSION = "0.6.0";
 // mozilla/translations inference/ + bergamot architecture preference for a
-// CPU server: quality-optimised "base-memory" beats "base" beats "tiny"
-const ARCH_PREFERENCE = ["base-memory", "base", "tiny"];
+// CPU server: quality-optimised "base-memory" beats "base" beats "tiny".
+// Overridable for low-RAM servers: TRANSLATION_ARCH=tiny (~30MB/pair instead
+// of ~100-200MB, at some quality cost).
+const ARCH_PREFERENCE = (process.env.TRANSLATION_ARCH || "base-memory,base,tiny")
+  .split(",")
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
 const DOWNLOAD_TIMEOUT_MS = 120000;
 const TRANSLATE_TIMEOUT_MS = 30000;
 const MAX_TEXT = 5000;
 const WORKER_RESTART_MS = 1000;
+// one worker's model gets this long to map in before the next pair starts —
+// staggered loading keeps peak startup memory at roughly one model, which
+// matters on small servers (concurrent loading trips the OOM killer)
+const WORKER_SETTLE_MS = Math.max(1000, Number(process.env.TRANSLATION_WORKER_SETTLE_MS || 8000));
 
 const langs = (process.env.TRANSLATION_LANGS || "")
   .split(",")
@@ -200,6 +209,12 @@ function spawnWorker(pair, log) {
   });
   entry.worker = child;
   entry.buffer = Buffer.alloc(0);
+  // a worker that stays up for a while proves the host is not thrashing —
+  // reset the crash backoff
+  if (entry.settleTimer) clearTimeout(entry.settleTimer);
+  entry.settleTimer = setTimeout(() => {
+    entry.exitStreak = 0;
+  }, WORKER_SETTLE_MS * 8);
   child.stdout.on("data", (chunk) => {
     entry.buffer = Buffer.concat([entry.buffer, chunk]);
     let idx;
@@ -222,11 +237,19 @@ function spawnWorker(pair, log) {
   });
   child.on("exit", (code) => {
     entry.worker = null;
+    if (entry.settleTimer) clearTimeout(entry.settleTimer);
     for (const resolve of entry.pending.splice(0)) resolve(null);
     if (!entry.stopping) {
+      const stderr = entry.lastError; // any fixed error marker the worker printed
+      entry.exitStreak = (entry.exitStreak || 0) + 1;
       entry.lastError = code ? `worker exited (code ${code})` : "worker exited";
-      log(`worker ${pair} exited (code ${code}) — restarting in ${WORKER_RESTART_MS}ms`);
-      setTimeout(() => spawnWorker(pair, log), WORKER_RESTART_MS);
+      const delay = Math.min(WORKER_RESTART_MS * entry.exitStreak, 15000);
+      const hint =
+        code === null && !stderr
+          ? " (killed by a signal — if this repeats the host is likely out of memory: reduce TRANSLATION_LANGS, set TRANSLATION_ARCH=tiny, or add swap)"
+          : "";
+      log(`worker ${pair} exited (code ${code}) — restarting in ${delay}ms${hint}`);
+      setTimeout(() => spawnWorker(pair, log), delay);
     }
   });
   log(`worker ${pair} started`);
@@ -244,9 +267,20 @@ function registerPair(pair, info, log) {
     buffer: Buffer.alloc(0),
     stopping: false,
     lastError: null,
+    exitStreak: 0,
   });
   state.phase = state.phase === "starting" ? "loading" : state.phase;
-  spawnWorker(pair, log);
+  // spawned later, one pair at a time (see startWorkersSequentially)
+}
+
+// spawn one worker per registered pair, waiting for each model to settle
+// before starting the next so peak startup memory stays at ~one model
+async function startWorkersSequentially(pairs, log) {
+  for (const pair of pairs) {
+    if (!state.pairs.has(pair)) continue;
+    spawnWorker(pair, log);
+    await sleep(WORKER_SETTLE_MS);
+  }
 }
 
 async function loadModels(log) {
@@ -309,6 +343,9 @@ async function loadModels(log) {
       }
     }
   }
+
+  state.phase = "loading";
+  await startWorkersSequentially(required.filter((p) => state.pairs.has(p)), log);
 
   // readiness: every required pair either has a live worker or is permanently
   // unavailable (no registry entry / download failed). Workers load their model
