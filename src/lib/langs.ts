@@ -79,11 +79,13 @@ export function pairStatus(lang: string): "release" | "nightly" | "unavailable" 
 // Never returns "en": ASCII-only text is indistinguishable from several
 // languages and translating English through an xx->en model would fail anyway.
 const LANG_MARKS: Record<string, string[]> = {
-  pl: ["ł", "ś", "ź", "ż", "ń"],
+  // ż is deliberately absent: Czech and Slovak use ž just as often, so it
+  // would misfire Czech/Slovak titles as Polish
+  pl: ["ł", "ś", "ź", "ń"],
   lt: ["ė", "į", "ų"],
   lv: ["ā", "ē", "ģ", "ķ", "ļ", "ņ", "ū"],
-  cs: ["ě", "ř", "ů", "ť"],
-  sk: ["ľ", "ĺ", "ŕ", "ô"],
+  cs: ["ě", "ř", "ů", "ť", "ž"],
+  sk: ["ľ", "ĺ", "ŕ", "ô", "ž"],
   hu: ["ő", "ű"],
   ro: ["ă", "ș", "ş", "ț", "ţ", "â", "î"],
   hr: ["đ", "ć"],
@@ -100,10 +102,10 @@ const LANG_MARKS: Record<string, string[]> = {
 
 const LANG_STOPWORDS: Record<string, string[]> = {
   de: ["der", "die", "das", "und", "mit", "für", "oder", "von"],
-  nl: ["het", "een", "van", "voor"],
+  nl: ["het", "een", "van", "voor", "met"],
   fr: ["les", "des", "avec", "pour", "dans", "sous"],
-  it: ["della", "delle", "dello", "nel", "con", "per", "che"],
-  es: ["con", "del", "una", "uno", "por", "donde"],
+  it: ["della", "delle", "dello", "nel", "con", "per", "che", "senza", "di"],
+  es: ["con", "del", "una", "uno", "por", "donde", "sin"],
   pt: ["para", "não", "em", "até", "você", "também", "com"],
   pl: ["oraz", "dla", "nie", "jest", "się"],
   cs: ["pro", "nebo", "ale", "který"],
@@ -141,9 +143,10 @@ export function guessLang(text: string): string | null {
     for (const w of list) if (words.has(w)) n += w.length;
     if (n) stop.set(lang, n);
   }
-  // length-weighted: one 4+ letter stopword can decide, short shared words
-  // like "die" (de/en) or "in" (sl/en) never do on their own
+  // length-weighted: a single 3+ letter stopword can decide (product titles
+  // are short — "Stofzuiger met cycloonfilter" has only "met"), and words
+  // shared between two candidate lists (con es/it, za hr/sl) tie out to null
   const byStop = [...stop.entries()].sort((a, b) => b[1] - a[1]);
-  if (byStop.length && byStop[0][1] >= 4 && (byStop.length === 1 || byStop[0][1] > byStop[1][1])) return byStop[0][0];
+  if (byStop.length && byStop[0][1] >= 3 && (byStop.length === 1 || byStop[0][1] > byStop[1][1])) return byStop[0][0];
   return null;
 }

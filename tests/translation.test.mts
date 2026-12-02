@@ -363,6 +363,21 @@ describe("language provenance helpers", () => {
     assert.equal(guessLang("Απορρυπαντικό"), "el");
   });
 
+  it("detects languages from single short function words in product titles", () => {
+    assert.equal(guessLang("Akku-Bohrschrauber mit 20 Drehmomentstufen"), "de");
+    assert.equal(guessLang("Stofzuiger met cycloonfilter"), "nl");
+    assert.equal(guessLang("Scopa elettrica senza filo 2 in 1"), "it");
+    assert.equal(guessLang("Aspiradora sin bolsa 700 W"), "es");
+    assert.equal(guessLang("Kl\u00e4dsatchel f\u00f6r verktyg"), "sv");
+  });
+
+  it("does not misfire on characters shared between related languages", () => {
+    // Czech \u017e must not be guessed Polish (Polish \u017c was removed from the marks)
+    assert.equal(guessLang("\u017dehli\u010dka s parn\u00ed stanic\u00ed"), null);
+    // con is shared es/it \u2014 ties must stay null instead of guessing
+    assert.equal(guessLang("Aspirapolvere con filtro HEPA"), null);
+  });
+
   it("refuses to guess ambiguous or ASCII-only text", () => {
     assert.equal(guessLang("Aluminium set 12 pieces"), null);
     assert.equal(guessLang("Aqua Cream 50 ml"), null);
