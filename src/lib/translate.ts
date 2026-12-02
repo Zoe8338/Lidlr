@@ -44,6 +44,9 @@ export type TranslateOutcome = {
 };
 
 let lastError: string | null = null;
+// sticky variant: never auto-cleared by a later success, so a batch report at
+// the end of a run can still name the error that failed its earlier rows
+let lastStickyError: string | null = null;
 let lastErrorAt: number | null = null;
 let lastSuccessAt: number | null = null;
 let consecutiveTransientFails = 0;
@@ -62,10 +65,10 @@ export function serviceUrl(): string {
   return SERVICE_URL;
 }
 
-// last reason a service request failed (null while requests succeed) —
-// surfaced by callers (translate-everything probe, health checks)
+// last reason a service request failed — survives later successes so
+// batch-job reports can name the error even when later rows hit the cache
 export function lastServiceError(): string | null {
-  return lastError;
+  return lastStickyError ?? lastError;
 }
 
 export function translationStats() {
@@ -79,7 +82,9 @@ export function translationStats() {
 }
 
 function noteFailure(message: string) {
-  lastError = message.slice(0, 300);
+  const msg = message.slice(0, 300);
+  lastError = msg;
+  lastStickyError = msg;
   lastErrorAt = Date.now();
   stats.failures++;
 }
@@ -145,6 +150,7 @@ export async function serviceLanguages(force = false): Promise<ServiceLanguages 
     return out;
   } catch (e) {
     lastError = `translation service unreachable (${e instanceof Error ? e.message : e}) — is the lidlr-translate container up?`;
+    lastStickyError = lastError;
     gLang.__lidlrTrLangs = { at: Date.now(), info: null };
     return null;
   }
@@ -180,8 +186,17 @@ type RawResult = { result: string | null; code: "ok" | "unsupported" | "failed" 
 // unsupported_pair (404) is a permanent answer for this pair and is returned
 // as such — the caller keeps the original text and the pair shows up in
 // diagnostics instead of being retried forever.
+// a 503 model_loading (sidecar downloading/spawning a pair — startup or lazy
+// load) gets its own patient window: booting a sidecar takes minutes, and the
+// normal 2/8/30 s retry budget would give up long before the model is ready
+const MODEL_LOADING_WAIT_MS = Math.max(
+  60_000,
+  Number(process.env.TRANSLATION_MODEL_LOADING_WAIT_MS || 5 * 60_000),
+);
+
 async function requestOnce(text: string, from: string): Promise<RawResult> {
   let lastCode: RawResult["code"] = "failed";
+  let modelLoadingMs = 0;
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
     if (Date.now() < suspendedUntil) return { result: null, code: "failed" };
     let r: Response;
@@ -225,10 +240,21 @@ async function requestOnce(text: string, from: string): Promise<RawResult> {
     }
     // 5xx/429 = transient (sidecar busy or still loading); other 4xx = permanent
     if (r.status >= 500 || r.status === 429) {
+      const j = (await r.json().catch(() => null)) as { error?: { code?: string } } | null;
+      const modelLoading = j?.error?.code === "model_loading";
       lastCode = "failed";
-      noteFailure(`HTTP ${r.status} from translation service`);
-      consecutiveTransientFails++;
-      if (tripBreaker()) return { result: null, code: lastCode };
+      noteFailure(`HTTP ${r.status} from translation service${modelLoading ? " (model loading — keeping retrying)" : ""}`);
+      if (modelLoading && modelLoadingMs < MODEL_LOADING_WAIT_MS) {
+        // expected during sidecar boot / lazy loads — do not trip the breaker
+        modelLoadingMs += 10_000;
+        await sleep(10_000);
+        attempt--;
+        continue;
+      }
+      if (!modelLoading) {
+        consecutiveTransientFails++;
+        if (tripBreaker()) return { result: null, code: lastCode };
+      }
       if (attempt < RETRY_DELAYS_MS.length) {
         await sleep(RETRY_DELAYS_MS[attempt]);
         continue;

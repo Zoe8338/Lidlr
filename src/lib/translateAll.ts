@@ -21,7 +21,7 @@
 import { prisma } from "./db.ts";
 import type { Prisma } from "@prisma/client";
 import { translateSpecsJson } from "./specsTranslate.ts";
-import { translateMany, translateTitle, translationEnabled, translationStats, lastServiceError } from "./translate.ts";
+import { translateMany, translateTitle, translationEnabled, translationStats, lastServiceError, serviceLanguages } from "./translate.ts";
 import { guessLang, isEnglishLang, langForCountry, sourceHash, localeToLang } from "./langs.ts";
 import { COUNTRIES } from "./lidl/catalog.ts";
 
@@ -148,6 +148,24 @@ export async function translateEverything(
   if (!translationEnabled()) {
     log("translation is disabled (AUTO_TRANSLATE / TRANSLATION_SERVICE_URL) — nothing done.");
     return summary;
+  }
+
+  // the sidecar answers /health and /v1/languages immediately, but translate
+  // POSTs fail with 503 until its models are loaded (a cold boot downloads
+  // every model and staggers worker starts — minutes). Wait for readiness so
+  // a batch run doesn't race the boot and burn every row on retries.
+  const bootDeadline = Date.now() + Math.max(60_000, Number(process.env.TRANSLATION_BOOT_WAIT_MS || 10 * 60_000));
+  for (;;) {
+    if (opts.shouldStop?.()) return summary;
+    const info = await serviceLanguages(true);
+    const phase = info?.phase ?? null;
+    if (!info || phase === "ready" || phase === "degraded") break;
+    if (Date.now() >= bootDeadline) {
+      log(`translation service still ${phase} after the boot wait — starting anyway (rows that fail are retried by the next pass).`);
+      break;
+    }
+    log(`translation service is ${phase} — waiting for its models to finish loading…`);
+    await new Promise((r) => setTimeout(r, 10_000));
   }
 
   // probe the service once with a tiny real request: if it does not answer,
