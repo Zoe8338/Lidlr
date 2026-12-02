@@ -249,6 +249,9 @@ model Product {
   images        String?
   // filenames (data/images/<sha256>.<ext>) of archived copies of imageUrl+images
   storedImages  String?
+  // ISO-3166 alpha-2 country codes the product is sold in, per the ParkPrice
+  // import (informational — shell products have no listings to derive this from)
+  soldIn        String?
   firstSeen     DateTime       @default(now())
   lastSeen      DateTime       @default(now())
   removed       Boolean        @default(false)

@@ -58,6 +58,42 @@ describe("parseProduct", () => {
     assert.ok(!p.images.some((u) => u.includes("other-product")));
   });
 
+  it("collects the lightbox gallery array, skipping cache thumbnails", () => {
+    const html = `<body><h1>Cordless drill</h1>(IAN 494209)
+      <script>
+        const galleryElements = [
+          { href: '/media/products/aaaa1111.jpg', type: 'image' },
+          { href: '/media/CACHE/images/products/aaaa1111/thumb.jpg', type: 'image' },
+          { href: '/media/products/bbbb2222.jpg', type: 'image' },
+        ];
+      </script>
+      <h2>Similar Products</h2></body>`;
+    const p = parseProduct(html);
+    assert.deepEqual(p.images, [
+      "https://www.park-price.com/media/products/aaaa1111.jpg",
+      "https://www.park-price.com/media/products/bbbb2222.jpg",
+    ]);
+  });
+
+  it("parses the Sold in flags into ISO country codes", () => {
+    const html = `<body><h1>Garden bag</h1>(IAN 509006)
+      <p><strong class="me-1">Sold in:</strong>
+        <span class="fi fi-at me-1" data-bs-title="Austria"></span>
+        <span class="fi fi-cz me-1" data-bs-title="Czechia"></span>
+        <span class="fi fi-fi me-1" data-bs-title="Finland"></span>
+      </p>
+      <h2>Similar Products</h2></body>`;
+    const p = parseProduct(html);
+    assert.deepEqual(p.soldIn, ["AT", "CZ", "FI"]);
+    const legacy = parseProduct(FULL);
+    assert.deepEqual(legacy.soldIn, ["DE"]);
+  });
+
+  it("returns no soldIn countries when the block is absent", () => {
+    const p = parseProduct("<html><body><h1>X</h1>(IAN 1)</body></html>");
+    assert.deepEqual(p.soldIn, []);
+  });
+
   it("handles og:image with content before property", () => {
     const html = `<head><meta content="https://media.sit-connect.com/x.jpg" property="og:image"></head><body><h1>Drill</h1>(IAN 409123)</body>`;
     const p = parseProduct(html);

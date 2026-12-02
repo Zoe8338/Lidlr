@@ -123,6 +123,7 @@ export type ParsedParkPriceProduct = {
   description: string | null;
   brand: string | null;
   category: string | null;
+  soldIn: string[];
   manuals: string[];
 };
 
@@ -156,6 +157,17 @@ function mainSection(html: string): string {
   return idx > 0 ? html.slice(0, idx) : html;
 }
 
+// "Sold in" block: one flag span per country (class "fi fi-<iso>", real pages)
+// or a /flags/<iso>.png image (older markup). Uppercase ISO-3166 alpha-2 codes.
+function parseSoldIn(mainHtml: string): string[] {
+  const scope = mainHtml.match(/Sold in[\s\S]{0,2000}?(?:<\/p>|<\/div>|<\/li>)/i)?.[0] ?? "";
+  if (!scope) return [];
+  const codes = new Set<string>();
+  for (const m of scope.matchAll(/fi fi-([a-z]{2})(?=["\s])/gi)) codes.add(m[1].toUpperCase());
+  for (const m of scope.matchAll(/flags\/([a-z]{2})\.(?:png|svg|gif|webp)/gi)) codes.add(m[1].toUpperCase());
+  return [...codes].slice(0, 40);
+}
+
 export function parseProduct(html: string): ParsedParkPriceProduct {
   const mainHtml = mainSection(html);
   const ian = html.match(/\(IAN:? ([0-9a-zA-Z]+)\)/)?.[1] ?? null;
@@ -166,10 +178,21 @@ export function parseProduct(html: string): ParsedParkPriceProduct {
   const og = html.match(/<meta[^>]+property=["']og:image["'][^>]*>/i)?.[0] ?? null;
   const img = og ? decodeEntities(og.match(/content=["']([^"']+)['"]/i)?.[1] ?? "") || null : null;
 
-  // gallery: og:image plus any Lidl-CDN product images in the main section
+  // gallery: og:image, the lightbox gallery array (full-size images, often
+  // hosted on park-price.com itself) and any Lidl-CDN product images in the
+  // main section
   const candidates: string[] = img ? [img] : [];
+  for (const g of mainHtml.matchAll(/galleryElements\s*=\s*\[([\s\S]{0,4000}?)\]/g)) {
+    for (const h of g[1].matchAll(/href:\s*["']([^"']+)["']/g)) {
+      let u = decodeEntities(h[1] ?? "");
+      if (u.startsWith("/")) u = `https://www.park-price.com${u}`;
+      if (/\/media\/CACHE\//i.test(u)) continue; // resized thumbnails
+      candidates.push(u);
+    }
+  }
   for (const m of mainHtml.matchAll(/<img\b[^>]+(?:data-src|src)=["']([^"']+)['"][^>]*>/gi)) {
     const u = decodeEntities(m[1] ?? "");
+    if (/\/flags\/[a-z]{2}\.(?:png|svg|gif|webp)/i.test(u)) continue; // Sold-in flag icons
     if (/^https?:\/\//i.test(u)) candidates.push(u);
   }
   const images = [...new Set(
@@ -206,6 +229,7 @@ export function parseProduct(html: string): ParsedParkPriceProduct {
 
   const brand = afterLabel(mainHtml, "Brand");
   const category = afterLabel(mainHtml, "Category");
+  const soldIn = parseSoldIn(mainHtml);
 
   // ParkPrice product pages link manuals two ways: a single "btnOpenPDF"
   // button and/or a "Download the file" table of <a class="downloads-link">,
@@ -216,7 +240,7 @@ export function parseProduct(html: string): ParsedParkPriceProduct {
       .map((m) => decodeEntities(m[1]))
       .filter(Boolean),
   )];
-  return { ian, title, img, images, description, brand, category, manuals };
+  return { ian, title, img, images, description, brand, category, soldIn, manuals };
 }
 
 // Lidl own-brand lookup by an explicit ParkPrice brand label (falls back to
@@ -346,7 +370,7 @@ export async function importParkPrice(
       continue;
     }
     summary.fetched++;
-    const { ian, title, img, images, description, brand, category, manuals } = parseProduct(html);
+    const { ian, title, img, images, description, brand, category, soldIn, manuals } = parseProduct(html);
     const englishDescription = (description || "").trim() || null;
 
     const matchedErp = ian ? byIan.get(ian) ?? null : null;
@@ -375,6 +399,7 @@ export async function importParkPrice(
               : {}),
             imageUrl: img ?? images[0] ?? null,
             ...(images.length > (img ? 1 : 0) ? { images: JSON.stringify(images) } : {}),
+            ...(soldIn.length ? { soldIn: JSON.stringify(soldIn) } : {}),
             ...(category ? { category: category.slice(0, 120) } : {}),
             ians: JSON.stringify([ian]),
             brandName: brandInfo?.brandName ?? null,
@@ -399,7 +424,7 @@ export async function importParkPrice(
     const changes: Record<string, string> = {};
     const p = await prisma.product.findUnique({
       where: { erpNumber: targetErp },
-      select: { title: true, titleEn: true, imageUrl: true, images: true, description: true, descriptionEn: true, category: true },
+      select: { title: true, titleEn: true, imageUrl: true, images: true, description: true, descriptionEn: true, category: true, soldIn: true },
     });
     const englishTitle = (title || "").trim();
     if (englishTitle && !p?.titleEn) {
@@ -418,6 +443,7 @@ export async function importParkPrice(
     }
     if (englishDescription && !p?.description) changes.description = englishDescription;
     if (category && !p?.category) changes.category = category.slice(0, 120);
+    if (soldIn.length && !p?.soldIn) changes.soldIn = JSON.stringify(soldIn);
     if (images.length && !p?.imageUrl) changes.imageUrl = images[0];
     if (images.length > (img ? 1 : 0) && !parseJsonList(p?.images)) changes.images = JSON.stringify(images);
     if (Object.keys(changes).length && !dryRun) {

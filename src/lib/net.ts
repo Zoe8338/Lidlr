@@ -13,6 +13,9 @@ export const IMAGE_HOST_SUFFIXES = [
   "lidl.gr", "lidl.ie", "lidl.hr", "lidl.si", "lidl.fi", "lidl.se", "lidl.dk",
   "lidl.lt", "lidl.lv", "lidl.ee", "lidl.cy", "lidl.lu", "lidl.com.mt",
   "lidl.ch", "lidl.co.uk", "sit-connect.com",
+  // ParkPrice re-hosts product images under /media/ on its own domain —
+  // many imported products have no Lidl-CDN image at all
+  "park-price.com",
 ];
 
 export function hostAllowed(hostname: string, suffixes: readonly string[]): boolean {

@@ -40,6 +40,13 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
     include: { listings: { include: { country: true }, orderBy: { countryCode: "asc" } } },
   });
   if (!product) notFound();
+  const soldIn = (() => {
+    try {
+      return JSON.parse(product.soldIn ?? "[]") as string[];
+    } catch {
+      return [] as string[];
+    }
+  })();
   const galleryImages = productImageSrcs(product);
 
   const snapshots = await prisma.snapshot.findMany({
@@ -100,6 +107,14 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
           <p style={{ color: "var(--muted)", marginTop: 0 }}>
             {product.brandName} · ERP {product.erpNumber} · first seen {fmtDate(product.firstSeen)}
           </p>
+          {soldIn.length ? (
+            <p style={{ color: "var(--muted)", marginTop: 0, fontSize: 13 }}>
+              Sold in (per ParkPrice):{" "}
+              {soldIn.map((cc) => (
+                <span key={cc} style={{ marginRight: 6 }}>{countryFlag(cc)} {cc}</span>
+              ))}
+            </p>
+          ) : null}
           {best && best.currentPrice != null ? (
             <p className="best-strip">
               {(() => {
