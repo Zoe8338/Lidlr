@@ -7,6 +7,7 @@ import { classifyProduct } from "../classify.ts";
 import { ensureBrandForSlug } from "../taxonomy.ts";
 import { ingestSourceCategory } from "../sourcecategories.ts";
 import { localeToLang, sourceHash } from "../langs.ts";
+import { archiveProductPages } from "../archives.ts";
 
 const prisma = new PrismaClient();
 
@@ -29,7 +30,13 @@ export type CrawlSummary = {
   errors: number;
   items: number;
   truncated?: number;
+  archived?: number;
 };
+
+// Product-page archive pass per crawled country (bounded, polite — the whole
+// catalog drains over a few daily runs; see the README's archive section).
+// 0 disables it.
+const ARCHIVE_PER_CRAWL = Math.max(0, Number(process.env.ARCHIVE_PER_CRAWL || 25));
 
 // per-brand/keyword cap; large storefronts (DE/UK) can return >1000 items for
 // a single brand keyword, so this must stay comfortably above numFound
@@ -340,6 +347,7 @@ export async function runCrawl(opts: CrawlOptions = {}): Promise<CrawlSummary> {
   let errors = 0;
   let items = 0;
   let truncated = 0;
+  let archived = 0;
 
   const countriesToCrawl = (await enabledCountries()).filter((c) => !opts.countries || opts.countries.map((x) => x.toUpperCase()).includes(c.code));
   const brandsToCrawl = BRANDS.filter((b) => !opts.brands || opts.brands.includes(b.slug));
@@ -386,6 +394,25 @@ export async function runCrawl(opts: CrawlOptions = {}): Promise<CrawlSummary> {
       `${cc.code}: ${countryItems.length} items, +${newItems - newBefore} new, ${priceChanges - changesBefore} price changes`,
     );
 
+    if (ARCHIVE_PER_CRAWL > 0 && countryItems.length) {
+      try {
+        const r = await archiveProductPages({
+          maxPerRun: ARCHIVE_PER_CRAWL,
+          countries: [cc.code],
+          shouldStop: opts.shouldStop,
+          onProgress: opts.onProgress,
+        });
+        archived += r.captured + r.duplicates;
+        if (r.captured + r.duplicates + r.failed > 0) {
+          opts.onProgress?.(
+            `${cc.code}: archived ${r.captured + r.duplicates} product page${r.captured + r.duplicates === 1 ? "" : "s"}${r.failed ? `, ${r.failed} failed` : ""}`,
+          );
+        }
+      } catch {
+        // the archive pass must never fail the crawl itself
+      }
+    }
+
     await sleep(DELAY_MS);
   }
 
@@ -401,5 +428,7 @@ export async function runCrawl(opts: CrawlOptions = {}): Promise<CrawlSummary> {
     },
   });
 
-  return truncated ? { runId: run.id, countries, newItems, priceChanges, errors, items, truncated } : { runId: run.id, countries, newItems, priceChanges, errors, items };
+  return truncated || archived
+    ? { runId: run.id, countries, newItems, priceChanges, errors, items, truncated, archived }
+    : { runId: run.id, countries, newItems, priceChanges, errors, items };
 }

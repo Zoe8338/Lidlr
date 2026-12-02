@@ -11,6 +11,7 @@ import {
   archiveRelPath,
   contentSha256,
   extractPageTitle,
+  extractStylesheetLinks,
   isMeaningfulCapture,
   isSafeArchiveRelPath,
   sanitizeArchivedHtml,
@@ -36,9 +37,11 @@ import {
 const FETCH_TIMEOUT_MS = 45_000;
 // Hard per-product ceiling so capture runs cannot exhaust the disk; old
 // snapshots are never auto-deleted, the cap only refuses new ones.
-export const MAX_SNAPSHOTS_PER_PRODUCT = 50;
+export const MAX_SNAPSHOTS_PER_PRODUCT = 100;
 
 const USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
+// polite pacing between successive page captures in a bulk/crawl pass
+const ARCHIVE_DELAY_MS = Math.max(0, Number(process.env.ARCHIVE_DELAY_MS || 1000));
 
 export type CaptureResult = {
   ok: boolean;
@@ -124,7 +127,10 @@ export async function captureArchive(opts: {
       return { ok: false, archiveId: null, duplicate: false, error: meaningful.reason };
     }
 
-    const clean = sanitizeArchivedHtml(html, finalUrl);
+    let clean = sanitizeArchivedHtml(html, finalUrl);
+    // inline the page's own stylesheets so the archived page keeps the
+    // original look even after Lidl removes the CSS from their CDN
+    clean = await inlineStylesheets(clean, finalUrl, progress);
     const sha = contentSha256(clean);
 
     // Identical content already archived for this country: keep the older
@@ -167,6 +173,49 @@ export async function captureArchive(opts: {
   }
 }
 
+
+// Fetches a snapshot's stylesheet links (allowlisted Lidl hosts only, small
+// byte caps) and inlines them as <style> blocks so the archived page keeps
+// its original appearance even if Lidl later deletes the CSS files. Relative
+// url() references inside the inlined CSS keep resolving against the pinned
+// <base href>. Failures leave the original <link> in place — the CDN copy is
+// still referenced as a fallback.
+const INLINE_CSS_MAX_PER_FILE = 1024 * 1024;
+const INLINE_CSS_MAX_TOTAL = 4 * 1024 * 1024;
+const INLINE_CSS_TIMEOUT_MS = 15_000;
+
+export async function inlineStylesheets(
+  html: string,
+  baseUrl: string,
+  progress?: (line: string) => void,
+): Promise<string> {
+  let inlined = 0;
+  let totalBytes = 0;
+  let out = html;
+  for (const { tag, url } of extractStylesheetLinks(html, baseUrl)) {
+    if (totalBytes >= INLINE_CSS_MAX_TOTAL) break;
+    try {
+      const res = await safeFetch(url, {
+        headers: { "user-agent": USER_AGENT, accept: "text/css,*/*;q=0.1" },
+        timeoutMs: INLINE_CSS_TIMEOUT_MS,
+        maxBytes: INLINE_CSS_MAX_PER_FILE,
+        hostSuffixes: ARCHIVE_HOST_SUFFIXES,
+      });
+      if (!/text\/css|text\/plain/i.test(res.contentType ?? "text/css")) continue;
+      const css = res.body.toString("utf8").replace(/<\/(style)/gi, "<\\/$1");
+      if (!css.trim()) continue;
+      totalBytes += css.length;
+      // function replacement so `$` sequences inside the CSS stay literal
+      out = out.replace(tag, () => `<style data-lidlr-inlined="${url}">${css}</style>`);
+      inlined++;
+    } catch {
+      // CSS unreachable at capture time — the original <link> stays as fallback
+    }
+  }
+  if (inlined) progress?.(`Inlined ${inlined} stylesheet${inlined === 1 ? "" : "s"}`);
+  return out;
+}
+
 async function recordFailure(opts: { erp: string; cc: string; url: string; error: string }): Promise<void> {
   try {
     await prisma.pageArchive.create({
@@ -184,46 +233,137 @@ async function recordFailure(opts: { erp: string; cc: string; url: string; error
   }
 }
 
-// The listing URL used for captures: same priority as the details/manuals
-// pass — the German page first (fullest content), otherwise the oldest
-// captured listing for the product.
-export async function preferredArchiveUrl(erp: string): Promise<{ url: string; countryCode: string } | null> {
-  const listings = await prisma.listing.findMany({
-    where: { erpNumber: erp, url: { not: null } },
-    select: { url: true, countryCode: true, id: true },
-    orderBy: { id: "asc" },
-  });
-  if (!listings.length) return null;
-  const de = listings.find((l) => l.countryCode === "DE");
-  const pick = de ?? listings[0];
-  return { url: pick.url!, countryCode: pick.countryCode };
-}
-
-// Bulk job: archive pages for products that have no successful snapshot yet.
+// Archive pass for a batch of (product, country) pairs, used by the admin
+// bulk job AND by the crawler (a bounded number of pages per country per
+// crawl, so the whole catalog drains over a few daily runs without hammering
+// Lidl). Every Lidl shop a product is listed in gets its own snapshot — the
+// per-country storefronts differ in language, price and availability.
+// Selection: tracked products first (their owners most likely want the
+// snapshot), then most recently seen. Only (product, country) pairs without a
+// recent successful snapshot are fetched — with ARCHIVE_REARCHIVE_DAYS > 0,
+// pairs whose newest snapshot is older than that window are re-snapshotted
+// for historical versions.
 export async function archiveProductPages(
-  opts: { maxPerRun?: number; shouldStop?: () => boolean; onProgress?: (line: string) => void } = {},
+  opts: {
+    maxPerRun?: number;
+    countries?: string[];
+    shouldStop?: () => boolean;
+    onProgress?: (line: string) => void;
+  } = {},
 ): Promise<{ products: number; captured: number; duplicates: number; failed: number }> {
   const max = Math.max(1, Math.min(opts.maxPerRun ?? 50, 500));
+  const wanted = opts.countries?.map((c) => c.toUpperCase());
+  const rearchiveDays = Number(process.env.ARCHIVE_REARCHIVE_DAYS || 0);
+  const recentCutoff = rearchiveDays > 0 ? new Date(Date.now() - rearchiveDays * 86_400_000) : null;
+
   const rows = await prisma.product.findMany({
-    where: { listings: { some: { url: { not: null } } }, pageArchives: { none: { status: "success" } } },
-    select: { erpNumber: true },
+    where: {
+      listings: {
+        some: { url: { not: null }, ...(wanted?.length ? { countryCode: { in: wanted } } : {}) },
+      },
+    },
+    select: {
+      erpNumber: true,
+      lastSeen: true,
+      trackings: { select: { id: true } },
+      listings: { select: { url: true, countryCode: true, id: true }, orderBy: { id: "asc" } },
+    },
     orderBy: { lastSeen: "desc" },
-    take: max * 2,
+    take: max * 5,
   });
+
+  // which (product, country) pairs are already covered by a recent snapshot
+  const covered = new Set<string>();
+  if (rows.length) {
+    const existing = await prisma.pageArchive.findMany({
+      where: {
+        erpNumber: { in: rows.map((r) => r.erpNumber) },
+        status: "success",
+        ...(wanted?.length ? { countryCode: { in: wanted } } : {}),
+      },
+      select: { erpNumber: true, countryCode: true, capturedAt: true },
+    });
+    for (const a of existing) {
+      if (recentCutoff && a.capturedAt < recentCutoff) continue;
+      covered.add(`${a.erpNumber}:${a.countryCode}`);
+    }
+  }
+
+  rows.sort((a, b) => Number(b.trackings.length > 0) - Number(a.trackings.length > 0));
+
   let captured = 0;
   let duplicates = 0;
   let failed = 0;
   let products = 0;
-  for (const row of rows) {
+  let budget = max;
+  outer: for (const row of rows) {
     if (opts.shouldStop?.()) break;
-    if (products >= max) break;
-    const target = await preferredArchiveUrl(row.erpNumber);
-    if (!target) continue;
-    products++;
+    let attempted = 0;
+    for (const listing of row.listings) {
+      if (budget <= 0 || opts.shouldStop?.()) break outer;
+      if (!listing.url) continue;
+      if (wanted?.length && !wanted.includes(listing.countryCode)) continue;
+      const key = `${row.erpNumber}:${listing.countryCode}`;
+      if (covered.has(key)) continue;
+      covered.add(key);
+      attempted++;
+      budget--;
+      try {
+        const r = await captureArchive({
+          erp: row.erpNumber,
+          url: listing.url,
+          countryCode: listing.countryCode,
+          onProgress: opts.onProgress,
+        });
+        if (r.ok) {
+          if (r.duplicate) duplicates++;
+          else captured++;
+        } else {
+          failed++;
+        }
+      } catch (err) {
+        // one bad pair (e.g. snapshot cap reached, disallowed URL) must not
+        // kill the whole pass
+        failed++;
+        opts.onProgress?.(
+          `${row.erpNumber}/${listing.countryCode}: ${err instanceof Error ? err.message : "capture failed"}`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, ARCHIVE_DELAY_MS));
+    }
+    if (attempted > 0) products++;
+  }
+  return { products, captured, duplicates, failed };
+}
+
+// Explicit admin request for ONE product: captures its page in every Lidl
+// country shop it is listed in (countries that already have a snapshot are
+// re-fetched too — the content dedupe collapses unchanged ones).
+export async function archiveProductEverywhere(
+  erp: string,
+  opts: { shouldStop?: () => boolean; onProgress?: (line: string) => void } = {},
+): Promise<{ countries: number; captured: number; duplicates: number; failed: number; errors: string[] }> {
+  const listings = await prisma.listing.findMany({
+    where: { erpNumber: erp, url: { not: null } },
+    select: { url: true, countryCode: true },
+    orderBy: { id: "asc" },
+  });
+  const seenCountries = new Set<string>();
+  let captured = 0;
+  let duplicates = 0;
+  let failed = 0;
+  const errors: string[] = [];
+  let countries = 0;
+  for (const listing of listings) {
+    if (opts.shouldStop?.()) break;
+    const cc = listing.countryCode.toUpperCase();
+    if (seenCountries.has(cc)) continue;
+    seenCountries.add(cc);
+    countries++;
     const r = await captureArchive({
-      erp: row.erpNumber,
-      url: target.url,
-      countryCode: target.countryCode,
+      erp,
+      url: listing.url!,
+      countryCode: cc,
       onProgress: opts.onProgress,
     });
     if (r.ok) {
@@ -231,9 +371,11 @@ export async function archiveProductPages(
       else captured++;
     } else {
       failed++;
+      errors.push(`${cc}: ${r.error ?? "capture failed"}`);
     }
+    await new Promise((resolve) => setTimeout(resolve, ARCHIVE_DELAY_MS));
   }
-  return { products, captured, duplicates, failed };
+  return { countries, captured, duplicates, failed, errors };
 }
 
 // Reads a stored snapshot back for serving. Returns null when the row is not

@@ -706,11 +706,24 @@ old specifications, references):
   `Content-Security-Policy: sandbox` (no `allow-same-origin`, no `allow-scripts`), and both viewer
   iframes add `sandbox=""` — archived content is untrusted, runs no JavaScript and cannot reach
   Lidlr cookies, sessions or APIs. The endpoint is rate-limited.
+- **Integrated into every crawl**: after each country's crawl finishes, `runCrawl` archives a
+  bounded batch (`ARCHIVE_PER_CRAWL`, default 25 pages, `0` disables) of that country's
+  (product, country) pairs that don't have a snapshot yet — tracked products first, then most
+  recently seen — so the whole catalog drains over a few daily runs without hammering Lidl (polite
+  `ARCHIVE_DELAY_MS`, default 1 s, between pages). **Every Lidl shop a product is listed in gets
+  its own snapshot** (language, price and availability differ per storefront). With
+  `ARCHIVE_REARCHIVE_DAYS > 0`, pairs whose newest snapshot is older than that many days get fresh
+  historical versions; the default `0` archives each pair once. The crawl summary reports the
+  batch as `archived`.
+- **The look is preserved**: at capture time the page's own stylesheets (allowlisted Lidl hosts,
+  max 8 files / 4 MB) are **inlined into the stored HTML**, so the archived page keeps the
+  original appearance even after Lidl removes the CSS from their CDN; relative image/font URLs
+  keep resolving against the pinned `<base href>`. Scripts are still stripped — the archived page
+  is a static, safe rendition of the original layout, not a re-execution of it.
 - **Admin controls** (Admin → Catalogue → Archives): request a capture for one product, bulk-capture
   products without an archive (confirmation checkbox, per-run limit through the shared job slots),
   view capture dates/statuses/errors, retry failed captures, delete individual snapshots, clean
-  orphaned files and see storage use. Captures only ever run from admin jobs — public browsing
-  never triggers outbound fetches.
+  orphaned files and see storage use. Public browsing never triggers outbound fetches.
 - **Legality/robots**: captures use the same public product URLs and polite pacing as the existing
   crawler, fetch nothing behind CAPTCHAs or logins, and do not bypass anti-bot measures. Snapshots
   are for personal, non-redistributed preservation via your own instance.

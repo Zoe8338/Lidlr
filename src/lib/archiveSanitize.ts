@@ -102,6 +102,32 @@ function escapeHtmlAttr(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+// Stylesheet <link> tags whose resolved target is an allowlisted HTTPS Lidl
+// host — candidates for inlining at capture time so the page keeps its look
+// even after Lidl removes the CSS from their CDN. Pure, unit-testable.
+export function extractStylesheetLinks(html: string, baseUrl: string): { tag: string; url: string }[] {
+  const out: { tag: string; url: string }[] = [];
+  const seen = new Set<string>();
+  for (const tag of html.match(/<link\b[^>]*>/gi) ?? []) {
+    if (!/rel\s*=\s*["']?stylesheet/i.test(tag)) continue;
+    const href = tag.match(/href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    const raw = href?.[1] ?? href?.[2] ?? href?.[3];
+    if (!raw) continue;
+    try {
+      const u = new URL(raw, baseUrl);
+      if (u.protocol !== "https:" || !hostAllowed(u.hostname)) continue;
+      const abs = u.toString();
+      if (seen.has(abs)) continue;
+      seen.add(abs);
+      out.push({ tag, url: abs });
+    } catch {
+      // unresolvable stylesheet reference — leave the tag untouched
+    }
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 export function extractPageTitle(html: string): string | null {
   const m = html.match(/<title[^>]*>([\s\S]{0,500}?)<\/title\s*>/i);
   if (!m) return null;

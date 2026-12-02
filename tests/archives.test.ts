@@ -5,6 +5,7 @@ import {
   archiveRelPath,
   contentSha256,
   extractPageTitle,
+  extractStylesheetLinks,
   hostAllowed,
   isMeaningfulCapture,
   isSafeArchiveRelPath,
@@ -124,4 +125,27 @@ test("extractPageTitle decodes entities and strips tags", () => {
   assert.equal(extractPageTitle("<title>Parkside &amp; Partner — 20 V</title>"), "Parkside & Partner — 20 V");
   assert.equal(extractPageTitle("<title><b>Nested</b> title</title>"), "Nested title");
   assert.equal(extractPageTitle("<html></html>"), null);
+});
+
+
+test("extractStylesheetLinks resolves relative hrefs and only allowlisted hosts", () => {
+  const html = `<html><head>
+    <link rel="stylesheet" href="/assets/main.css">
+    <link rel="stylesheet" href="https://cdn.lidl.de/second.css">
+    <link rel="preconnect" href="https://evil.example/x.css">
+    <link rel="stylesheet" href="https://evil.example/y.css">
+    <link rel="stylesheet" href="/assets/main.css">
+    <link rel="stylesheet" href="https://www.lidl.de/fonts.css">
+  </head></html>`;
+  const links = extractStylesheetLinks(html, "https://www.lidl.de/p/x");
+  assert.deepEqual(
+    links.map((l) => l.url),
+    [
+      "https://www.lidl.de/assets/main.css",
+      "https://cdn.lidl.de/second.css",
+      "https://www.lidl.de/fonts.css",
+    ],
+  );
+  // tags are kept so the capture pass can replace them in place
+  assert.equal(links.every((l) => l.tag.startsWith("<link")), true);
 });

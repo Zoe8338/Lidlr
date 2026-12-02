@@ -1,10 +1,10 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { prisma } from "@/lib/db";
 import { guardAdmin } from "@/lib/admin";
 import { startAdminJob, type JobHandle } from "@/lib/jobs";
 import { recordAudit } from "@/lib/audit";
-import { preferredArchiveUrl } from "@/lib/archives";
 import { setFlash } from "./flash";
 
 // Admin controls for the Lidl product-page archives (Wayback-style snapshots).
@@ -20,30 +20,32 @@ function revalidate() {
   revalidatePath("/admin?tab=archives");
 }
 
-// Requests a capture for one product (its preferred listing URL is used: the
-// German page when present, otherwise the oldest captured listing).
+// Requests a capture for one product in EVERY Lidl country shop it is listed
+// in — the per-country storefronts differ in language, price and availability,
+// so each gets its own snapshot (unchanged pages are deduped by content hash).
 export async function adminArchiveProduct(formData: FormData) {
   try {
     const admin = await guard();
     const erp = String(formData.get("erp") || "").trim();
     if (!/^[\w-]{1,40}$/.test(erp)) throw new Error("Enter a valid ERP number");
-    const target = await preferredArchiveUrl(erp);
-    if (!target) throw new Error("This product has no Lidl store page URL to archive");
+    const hasListings = await prisma.listing.count({ where: { erpNumber: erp, url: { not: null } } });
+    if (!hasListings) throw new Error("This product has no Lidl store page URLs to archive");
     const started = await startAdminJob({
       name: `archive page ${erp}`,
       type: "archive",
       scope: erp,
       requestedBy: admin.email,
       fn: async (job: JobHandle) => {
-        const { captureArchive } = await import("@/lib/archives");
-        const r = await captureArchive({
-          erp,
-          url: target.url,
-          countryCode: target.countryCode,
-          onProgress: job.progress,
-        });
-        if (!r.ok) throw new Error(r.error ?? "Capture failed");
-        return r.duplicate ? "Identical snapshot already archived — nothing new stored" : "Page captured and stored";
+        const { archiveProductEverywhere } = await import("@/lib/archives");
+        const r = await archiveProductEverywhere(erp, { shouldStop: job.cancelled, onProgress: job.progress });
+        if (r.captured + r.duplicates === 0 && r.failed > 0) {
+          throw new Error(`Failed to archive product page. ${r.errors[0] ?? ""}`.trim());
+        }
+        return (
+          `Product page archived successfully — ${r.captured} captured, ${r.duplicates} unchanged (deduped), ` +
+          `${r.failed} failed of ${r.countries} countries` +
+          (r.errors.length ? `\nfailures: ${r.errors.slice(0, 8).join("; ")}` : "")
+        );
       },
     });
     setFlash(
@@ -59,7 +61,8 @@ export async function adminArchiveProduct(formData: FormData) {
   revalidate();
 }
 
-// Bulk capture for products that have no successful snapshot yet.
+// Bulk capture: every (product, country) pair that has a store page but no
+// recent snapshot yet.
 export async function adminArchiveMissing(formData: FormData) {
   try {
     const admin = await guard();

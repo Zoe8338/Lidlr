@@ -1885,7 +1885,7 @@ async function Archives() {
       <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginTop: 16 }}>
         <form action={adminArchiveProduct} className="card" style={{ padding: "12px 16px", flex: "1 1 280px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <input className="input" name="erp" placeholder="ERP number, e.g. 5713000" style={{ flex: "1 1 140px" }} required />
-          <button className="button" type="submit">Archive this product&rsquo;s page</button>
+          <button className="button" type="submit">Archive page in all its countries</button>
         </form>
         <form action={adminArchiveMissing} className="card" style={{ padding: "12px 16px", flex: "1 1 320px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <input className="input" type="number" name="max" min="1" max="500" defaultValue={50} style={{ width: 90 }} />
