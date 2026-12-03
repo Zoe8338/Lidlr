@@ -58,39 +58,44 @@ import { PageNumbers } from "@/components/Pager";
 import HealthPanel from "./HealthPanel";
 import { Overview } from "./OverviewPanel";
 import { JobRunsTable } from "./JobRunsTable";
+import { dictFor, type TranslationKey } from "@/lib/i18n/dictionaries";
+import { displayLang } from "@/lib/display";
 
 export const dynamic = "force-dynamic";
 
 export const metadata = { title: "Admin — Lidlr", robots: { index: false, follow: false } };
 
 // Grouped admin navigation. Each tab carries the capability its server
-// actions enforce; tabs are filtered by the signed-in admin's role.
-const TAB_GROUPS: { label: string; tabs: readonly (readonly [string, string, string])[] }[] = [
-  { label: "Dashboard", tabs: [["overview", "Overview", "view"], ["audit", "Audit", "audit"]] },
+// actions enforce; tabs are filtered by the signed-in admin's role. Labels
+// come from the UI dictionaries — the admin panel follows the visitor's
+// website language like the rest of the site.
+const TAB_GROUPS: { label: TranslationKey; tabs: readonly (readonly [string, TranslationKey, string])[] }[] = [
+  { label: "admin.dashboard", tabs: [["overview", "admin.tab.overview", "view"], ["audit", "admin.tab.audit", "audit"]] },
   {
-    label: "Catalogue",
+    label: "admin.catalogue",
     tabs: [
-      ["products", "Products", "products"],
-      ["catalog", "Taxonomy", "quality"],
-      ["quality", "Data quality", "quality"],
-      ["prices", "Price monitoring", "prices"],
-      ["leaflets", "Leaflets", "leaflets"],
-      ["media", "Media", "media"],
-      ["archives", "Archives", "media"],
+      ["products", "admin.tab.products", "products"],
+      ["catalog", "admin.tab.catalog", "quality"],
+      ["quality", "admin.tab.quality", "quality"],
+      ["prices", "admin.tab.prices", "prices"],
+      ["leaflets", "admin.tab.leaflets", "leaflets"],
+      ["media", "admin.tab.media", "media"],
+      ["archives", "admin.tab.archives", "media"],
     ],
   },
   {
-    label: "Operations",
-    tabs: [["jobs", "Jobs", "jobs"], ["countries", "Countries", "countries"], ["notifications", "Notifications", "notifications"]],
+    label: "admin.operations",
+    tabs: [["jobs", "admin.tab.jobs", "jobs"], ["countries", "admin.tab.countries", "countries"], ["notifications", "admin.tab.notifications", "notifications"]],
   },
-  { label: "Users", tabs: [["users", "Users", "users"]] },
-  { label: "System", tabs: [["api", "API keys", "api"], ["system", "System", "system"]] },
+  { label: "admin.users", tabs: [["users", "admin.users", "users"]] },
+  { label: "admin.system", tabs: [["api", "admin.tab.api", "api"], ["system", "admin.tab.system", "system"]] },
 ];
 
 const TABS = TAB_GROUPS.flatMap((g) => g.tabs);
 
 
-function Tabs({ active, role }: { active: string; role: AdminRole }) {
+async function Tabs({ active, role }: { active: string; role: AdminRole }) {
+  const tr = dictFor(await displayLang());
   return (
     <nav className="admin-tabs" style={{ flexWrap: "wrap", rowGap: 6 }}>
       {TAB_GROUPS.map((grp) => {
@@ -98,8 +103,8 @@ function Tabs({ active, role }: { active: string; role: AdminRole }) {
         if (!tabs.length) return null;
         return (
           <span key={grp.label} style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
-            <span className="meta" style={{ padding: "0 2px" }}>{grp.label}</span>
-            {tabs.map(([id, label]) => (
+            <span className="meta" style={{ padding: "0 2px" }}>{tr(grp.label)}</span>
+            {tabs.map(([id, labelKey]) => (
               <Link
                 key={id}
                 href={`/admin?tab=${id}`}
@@ -110,7 +115,7 @@ function Tabs({ active, role }: { active: string; role: AdminRole }) {
                     : undefined
                 }
               >
-                {label}
+                {tr(labelKey)}
               </Link>
             ))}
           </span>

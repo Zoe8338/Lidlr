@@ -5,7 +5,7 @@ import { prisma } from "@/lib/db";
 import { guardAdmin } from "@/lib/admin";
 import { recordAudit } from "@/lib/audit";
 import { translateOne, invalidateTranslations } from "@/lib/translate";
-import { sourceHash, isUiLanguage } from "@/lib/langs";
+import { sourceHash, isUiLanguage, resolveSourceLang } from "@/lib/langs";
 import { setFlash } from "./flash";
 
 function guard() {
@@ -76,7 +76,7 @@ export async function adminTestProductTranslation(formData: FormData) {
     revalidatePath("/admin");
     return;
   }
-  const from = p.titleLanguage || null;
+  const from = resolveSourceLang(p.titleLanguage);
   if (!p.title || !from) {
     setFlash(`Cannot test: ${erp} has no title or no known source language.`, false);
     revalidatePath("/admin");
@@ -108,10 +108,11 @@ export async function adminResetTranslations(formData: FormData) {
     [p.description, p.descriptionLanguage],
     [p.specs, p.specsLanguage],
   ] as const) {
-    if (text && lang) {
-      const list = groups.get(lang) ?? [];
+    const resolved = resolveSourceLang(lang);
+    if (text && resolved) {
+      const list = groups.get(resolved) ?? [];
       list.push(text);
-      groups.set(lang, list);
+      groups.set(resolved, list);
     }
   }
   let invalidated = 0;

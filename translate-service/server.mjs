@@ -602,6 +602,14 @@ const httpServer = http.createServer(async (req, res) => {
           modelVersion: e.modelVersion,
           ready: Boolean(e.worker),
         })),
+        // pairs whose on-demand load failed for a persistent reason (no model
+        // in the registry, resident pair limit, download failure) — lets the
+        // app distinguish "unsupported" from "supported but not loaded yet"
+        unavailable: [...lazyFailed.entries()].map(([pair, f]) => ({
+          pair,
+          reason: f.reason,
+          at: f.at,
+        })),
       });
     }
 

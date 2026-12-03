@@ -15,7 +15,7 @@ import { productImageSrcs } from "@/lib/images";
 import { ArchiveLink, type ArchiveSnapshot } from "@/components/ArchiveLink";
 import { displayLang, translateDisplayMap, translateLongText, specValueTranslatable } from "@/lib/display";
 import { dictFor } from "@/lib/i18n/dictionaries";
-import { langForCountry } from "@/lib/langs";
+import { resolveSourceLang } from "@/lib/langs";
 
 export const dynamic = "force-dynamic";
 
@@ -161,7 +161,8 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
   // ---- on-demand display translation (batched for the whole page) ----------
   const tr = dictFor(await displayLang());
   const locale = await displayLang();
-  const titleFrom = product.titleLanguage ?? langForCountry(best?.countryCode ?? product.listings[0]?.countryCode) ?? "en";
+  const titleFrom =
+    resolveSourceLang(product.titleLanguage) ?? resolveSourceLang(best?.countryCode ?? product.listings[0]?.countryCode) ?? "en";
   const descFrom = product.descriptionLanguage ?? titleFrom;
   const specsFrom = product.specsLanguage ?? descFrom;
   const descriptionDisplay = product.description ? await translateLongText(product.description, descFrom, locale) : null;
@@ -171,7 +172,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
     return items;
   });
   const listingItems = product.listings.flatMap((l) => {
-    const from = langForCountry(l.countryCode) ?? "en";
+    const from = resolveSourceLang(l.countryCode) ?? "en";
     const items = [];
     if (l.stockText?.trim()) items.push({ key: `stock:${l.id}`, text: l.stockText, from });
     if (l.promo?.trim()) items.push({ key: `promo:${l.id}`, text: l.promo, from });

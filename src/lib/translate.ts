@@ -70,6 +70,8 @@ export type TranslateOutcome = {
   to: string;
   // how the translation was produced: direct pair, en pivot, or null
   route?: "direct" | "pivot" | null;
+  // pivot diagnostics: per-leg statuses in order (source→en, en→target)
+  legs?: TranslateStatus[];
 };
 
 let lastError: string | null = null;
@@ -180,10 +182,21 @@ function noteRequest(from: string, to: string, chars: number, status: TranslateS
 }
 
 // ---- persisted activity log (admin dashboard metrics over time) -------------
-// One small row per finished translation item. Failures, timeouts and
-// unsupported pairs are recorded too — the dashboard distinguishes them.
+// One small row per finished translation item. Canonical event vocabulary
+// (mirrored in prisma/schema.prisma): "translated" = fresh successful
+// inference, "cache" = cache hit, "unchanged" = source already in target
+// language, "failed" / "timeout" = unsuccessful (never cached),
+// "unsupported" / "no_route" = pair cannot be served. Only "translated" and
+// "cache" count as successful translations.
 // Fire-and-forget: a log failure must never break a translation or a page.
-type EventStatus = "translated" | "cache" | "unchanged" | "failed" | "unsupported" | "no_route";
+type EventStatus =
+  | "translated"
+  | "cache"
+  | "unchanged"
+  | "failed"
+  | "timeout"
+  | "unsupported"
+  | "no_route";
 
 function logEvent(from: string, to: string, status: EventStatus, chars: number, ms: number) {
   void prisma.translationEvent
@@ -210,6 +223,10 @@ export type ServiceLanguages = {
   target: string;
   phase: string | null;
   pairs: PairInfo[];
+  // pairs whose lazy load permanently failed (no registry model, resident
+  // limit reached, …) — these are genuinely unsupported right now, unlike
+  // pairs that are simply not loaded yet
+  unavailable?: { pair: string; reason: string; at: number }[];
 };
 
 type LangCache = { at: number; info: ServiceLanguages | null };
@@ -289,6 +306,10 @@ const MODEL_LOADING_WAIT_MS = Math.max(
   60_000,
   Number(process.env.TRANSLATION_MODEL_LOADING_WAIT_MS || 5 * 60_000),
 );
+const MODEL_LOADING_POLL_MS = Math.max(
+  50,
+  Number(process.env.TRANSLATION_MODEL_LOADING_POLL_MS || 10_000),
+);
 
 async function requestOnce(text: string, from: string, to: string, deadlineMs?: number): Promise<RawResult> {
   const startedAt = Date.now();
@@ -344,18 +365,22 @@ async function requestOnce(text: string, from: string, to: string, deadlineMs?: 
     // 5xx/429 = transient (sidecar busy or still loading); other 4xx = permanent
     if (r.status >= 500 || r.status === 429) {
       const j = (await r.json().catch(() => null)) as { error?: { code?: string } } | null;
-      const modelLoading = j?.error?.code === "model_loading";
+      // model_loading: the pair is supported but its model is being downloaded
+      // and loaded (lazy load); model_not_ready: the model is resident but its
+      // worker is still starting. Both get the patient window — an unloaded
+      // model is NEVER treated as an unsupported pair.
+      const modelWaiting = j?.error?.code === "model_loading" || j?.error?.code === "model_not_ready";
       lastCode = "failed";
-      noteFailure(`HTTP ${r.status} from translation service${modelLoading ? " (model loading — keeping retrying)" : ""}`, from, to);
-      if (modelLoading && modelLoadingMs < MODEL_LOADING_WAIT_MS) {
+      noteFailure(`HTTP ${r.status} from translation service${modelWaiting ? " (model loading — keeping retrying)" : ""}`, from, to);
+      if (modelWaiting && modelLoadingMs < MODEL_LOADING_WAIT_MS) {
         if (expired()) return { result: null, code: "timeout" };
         // expected during sidecar boot / lazy loads — do not trip the breaker
-        modelLoadingMs += 10_000;
-        await sleep(10_000);
+        modelLoadingMs += MODEL_LOADING_POLL_MS;
+        await sleep(MODEL_LOADING_POLL_MS);
         attempt--;
         continue;
       }
-      if (!modelLoading) {
+      if (!modelWaiting) {
         consecutiveTransientFails++;
         if (tripBreaker()) return { result: null, code: lastCode };
       }
@@ -426,7 +451,15 @@ async function cachePut(
 
 // ---- single text, one language pair -----------------------------------------
 
-async function translateOneOnPair(
+// Concurrent identical requests are coalesced: multiple visitors asking for
+// the same (text, pair) share one inference instead of triggering duplicate
+// work or a retry storm against a lazily loading model.
+const gInFlight = globalThis as unknown as {
+  __lidlrTrInFlight?: Map<string, Promise<TranslateOutcome>>;
+};
+const inFlightMap = (gInFlight.__lidlrTrInFlight ??= new Map());
+
+async function translateOneOnPairUncached(
   text: string,
   from: string,
   to: string,
@@ -434,47 +467,75 @@ async function translateOneOnPair(
 ): Promise<TranslateOutcome> {
   const startedAt = Date.now();
   const langs = await serviceLanguages();
-  const modelVersion = modelVersionFor(langs, from, to);
-  if (!modelVersion) {
-    // pair not loaded / service unreachable: a definitive answer from the
-    // languages endpoint means unsupported, anything else is a failure
-    const pair = langs?.pairs.find((p) => p.from === from && p.to === to);
-    if (langs && !pair) {
-      stats.noRoute++;
-      noteRequest(from, to, text.length, "unsupported", Date.now() - startedAt);
-      logEvent(from, to, "unsupported", text.length, Date.now() - startedAt);
-      return { result: null, status: "unsupported", from, to, route: "direct" };
-    }
-    noteRequest(from, to, text.length, "failed", Date.now() - startedAt);
+  if (!langs) {
+    // service unreachable — /v1/translate would fail the same way; keep the
+    // original text and let the circuit breaker back the service off
+    const ms = Date.now() - startedAt;
+    noteRequest(from, to, text.length, "failed", ms);
     return { result: null, status: "failed", from, to, route: "direct" };
   }
-
-  const key = cacheKey({ engine: ENGINE, engineVersion: ENGINE_VERSION, modelVersion, from, to, text });
-  const cached = await cacheGet(key);
-  if (cached) {
-    stats.cacheHits++;
-    pairStats(from, to).cache++;
-    const ms = Date.now() - startedAt;
-    noteRequest(from, to, text.length, "cache", ms);
-    logEvent(from, to, "cache", text.length, ms);
-    return { result: cached, status: "cache", from, to, route: "direct" };
+  // The pair list only contains RESIDENT pairs. A pair missing from it may
+  // still be supported — the sidecar lazy-loads it on first /v1/translate —
+  // so the decision is left to the translate endpoint: 404 unsupported_pair
+  // is definitive, 503 model_loading / model_not_ready gets a patient retry.
+  // Never classify a not-yet-loaded model as unsupported.
+  const modelVersion = modelVersionFor(langs, from, to);
+  const key = modelVersion ? cacheKey({ engine: ENGINE, engineVersion: ENGINE_VERSION, modelVersion, from, to, text }) : null;
+  if (key) {
+    const cached = await cacheGet(key);
+    if (cached) {
+      stats.cacheHits++;
+      pairStats(from, to).cache++;
+      const ms = Date.now() - startedAt;
+      noteRequest(from, to, text.length, "cache", ms);
+      logEvent(from, to, "cache", text.length, ms);
+      return { result: cached, status: "cache", from, to, route: "direct" };
+    }
   }
 
   const raw = await requestOnce(text.slice(0, MAX_TEXT), from, to, opts.deadlineMs);
   const ms = Date.now() - startedAt;
   if (raw.code === "ok" && raw.result) {
-    await cachePut(key, modelVersion, from, to, text, raw.result);
+    // A lazily loaded pair had no model version before this request. Refresh
+    // the pair list once so the result is cached under its real model version;
+    // without provenance the result is not cached at all (a model upgrade must
+    // never silently reuse stale output).
+    let version = modelVersion;
+    if (!version) {
+      const refreshed = await serviceLanguages(true);
+      version = modelVersionFor(refreshed, from, to);
+      if (version) {
+        await cachePut(cacheKey({ engine: ENGINE, engineVersion: ENGINE_VERSION, modelVersion: version, from, to, text }), version, from, to, text, raw.result);
+      }
+    } else {
+      await cachePut(key!, version, from, to, text, raw.result);
+    }
     stats.ok++;
     noteRequest(from, to, text.length, "ok", ms);
     logEvent(from, to, "translated", text.length, ms);
     return { result: raw.result, status: "ok", from, to, route: "direct" };
   }
-  const status: TranslateStatus = raw.code === "unsupported" ? "unsupported" : raw.code === "timeout" ? "timeout" : "failed";
+  const status: TranslateStatus =
+    raw.code === "unsupported" ? "unsupported" : raw.code === "timeout" ? "timeout" : "failed";
   noteRequest(from, to, text.length, status, ms);
-  if (status === "failed" || status === "unsupported") {
-    logEvent(from, to, status === "unsupported" ? "unsupported" : "failed", text.length, ms);
+  if (status === "failed" || status === "unsupported" || status === "timeout") {
+    logEvent(from, to, status === "unsupported" ? "unsupported" : status === "timeout" ? "timeout" : "failed", text.length, ms);
   }
   return { result: null, status, from, to, route: "direct" };
+}
+
+async function translateOneOnPair(
+  text: string,
+  from: string,
+  to: string,
+  opts: { deadlineMs?: number } = {},
+): Promise<TranslateOutcome> {
+  const dedupeKey = `${from}\u0000${to}\u0000${sourceHash(text)}`;
+  const existing = inFlightMap.get(dedupeKey);
+  if (existing) return existing;
+  const p = translateOneOnPairUncached(text, from, to, opts).finally(() => inFlightMap.delete(dedupeKey));
+  inFlightMap.set(dedupeKey, p);
+  return p;
 }
 
 // translate one text from `from` to `to`, resolving direct/pivot routes.
@@ -509,18 +570,26 @@ export async function translateOne(
   }
 
   // pivot through English: both legs must succeed or the whole translation
-  // fails — the original text is kept, never a half-translated result.
+  // fails — the original text is kept, never a half-translated result. The
+  // deadline is shared across BOTH legs so a slow first leg cannot let the
+  // second leg blow the caller's interactive budget.
   const [s, mid, , d] = route.legs;
-  const leg1 = await translateOneOnPair(trimmed, s, mid, opts);
-  if (!leg1.result) return { result: null, status: leg1.status, from: src, to: dst, route: "pivot" };
-  const leg2 = await translateOneOnPair(leg1.result, mid, d, opts);
-  if (!leg2.result) return { result: null, status: leg2.status, from: src, to: dst, route: "pivot" };
+  const pivotStarted = Date.now();
+  const legDeadline = () => {
+    if (opts.deadlineMs == null) return undefined;
+    return Math.max(0, opts.deadlineMs - (Date.now() - pivotStarted));
+  };
+  const leg1 = await translateOneOnPair(trimmed, s, mid, { ...opts, deadlineMs: legDeadline() });
+  if (!leg1.result) return { result: null, status: leg1.status, from: src, to: dst, route: "pivot", legs: [leg1.status] };
+  const leg2 = await translateOneOnPair(leg1.result, mid, d, { ...opts, deadlineMs: legDeadline() });
+  if (!leg2.result) return { result: null, status: leg2.status, from: src, to: dst, route: "pivot", legs: [leg1.status, leg2.status] };
   return {
     result: leg2.result,
     status: leg1.status === "cache" && leg2.status === "cache" ? "cache" : "ok",
     from: src,
     to: dst,
     route: "pivot",
+    legs: [leg1.status, leg2.status],
   };
 }
 

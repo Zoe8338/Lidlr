@@ -121,6 +121,34 @@ export function langForCountry(code: string | null | undefined): string | null {
   return c ? localeToLang(c.locale) : null;
 }
 
+// Every language Lidlr can meaningfully operate in: registry pair endpoints,
+// UI languages, and the language part of every configured country locale.
+const KNOWN_LANGS: ReadonlySet<string> = new Set([
+  ...[...KNOWN_PAIRS].flatMap((p) => p.replace("*", "").split("-")),
+  ...UI_LANGUAGES.map((l) => l.code),
+  ...COUNTRIES.map((c) => localeToLang(c.locale)),
+]);
+
+// Centralised resolution of a stored provenance value into a SOURCE LANGUAGE.
+// Callers pass values of mixed nature: country codes ("AT"), locales
+// ("de_AT"), or plain language codes ("de"). Order matters:
+//   1. a Lidl country code resolves through the country configuration first
+//      (AT -> de, BE -> fr, GR -> el, IE/CY/MT -> en, LU -> de, SI -> sl, …)
+//   2. a locale identifier converts to its language part (pt-PT -> pt)
+//   3. an existing known language code is preserved as-is
+// Returns null for anything else — an unknown value must never silently
+// become a wrong language (a bogus source would pipe text through the wrong
+// model and produce garbage). Callers keep the original text when null.
+export function resolveSourceLang(value: string | null | undefined): string | null {
+  const v = (value ?? "").trim();
+  if (!v) return null;
+  const viaCountry = langForCountry(v);
+  if (viaCountry) return viaCountry;
+  const lang = localeToLang(v);
+  if (KNOWN_LANGS.has(lang) && (lang === v.toLowerCase() || /[-_]/.test(v))) return lang;
+  return null;
+}
+
 export function isEnglishLang(lang: string | null | undefined): boolean {
   return (lang || "").toLowerCase() === "en";
 }

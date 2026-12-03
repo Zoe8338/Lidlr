@@ -579,7 +579,9 @@ model TranslationEvent {
   id         Int      @id @default(autoincrement())
   sourceLang String
   targetLang String
-  // translated | cache | failed | unsupported | no_route
+  // Canonical event vocabulary (see src/lib/translate.ts logEvent):
+  // translated | cache | unchanged | failed | timeout | unsupported | no_route
+  // Only "translated" and "cache" are successful translations.
   status     String
   chars      Int
   durationMs Int
