@@ -92,11 +92,15 @@ export function sanitizeArchivedHtml(
   out = out.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)/gi, "");
   out = out.replace(/(href|src|action|formaction|poster)\s*=\s*("|')\s*(javascript|vbscript|data(?!:image\/)):?[^"']*\2/gi, '$1="#"');
   out = out.replace(/<a\b([^>]*)\bhref\s*=\s*("|')\s*(javascript|vbscript):[^"']*\2/gi, '<a$1href="#"');
+  // navigation stays inside the archive: Lidl links go through the lookup
+  // route (archived copy when available, explicit "unavailable" otherwise),
+  // external links are dead — nothing inside the frame can leave the archive
+  out = rewriteArchiveLinks(out, capturedUrl);
 
   const base = `<base href="${escapeHtmlAttr(capturedUrl)}">`;
   const bannerText = opts.keepScripts
-    ? "Lidlr archived copy &mdash; captured from the original Lidl page. Runs in an isolated offline sandbox: no purchases, no sign-in; this is not the live website."
-    : "Lidlr archived copy &mdash; captured from the original Lidl page. Scripts are removed and links are disabled; this is not the live website.";
+    ? "Lidlr archived copy &mdash; captured from the original Lidl page. Runs in an isolated offline sandbox: no purchases, no sign-in; links open other archived pages when available."
+    : "Lidlr archived copy &mdash; captured from the original Lidl page. Scripts are removed; links open other archived pages when available. This is not the live website.";
   const banner = `<div style="background:#0e62c4;color:#fff;font:13px/1.4 system-ui,sans-serif;padding:8px 14px">${bannerText}</div>`;
   const head = `<meta name="robots" content="noindex">${base}${banner}`;
   if (/<head[^>]*>/i.test(out)) {
@@ -139,6 +143,8 @@ export function extractImageUrls(html: string, baseUrl: string, cap = 20): strin
 // Stylesheet <link> tags whose resolved target is an allowlisted HTTPS Lidl
 // host — candidates for inlining at capture time so the page keeps its look
 // even after Lidl removes the CSS from their CDN. Pure, unit-testable.
+const MAX_STYLESHEETS = 12;
+
 export function extractStylesheetLinks(html: string, baseUrl: string): { tag: string; url: string }[] {
   const out: { tag: string; url: string }[] = [];
   const seen = new Set<string>();
@@ -157,7 +163,7 @@ export function extractStylesheetLinks(html: string, baseUrl: string): { tag: st
     } catch {
       // unresolvable stylesheet reference — leave the tag untouched
     }
-    if (out.length >= 8) break;
+    if (out.length >= MAX_STYLESHEETS) break;
   }
   return out;
 }
@@ -198,4 +204,116 @@ export function isMeaningfulCapture(html: string): { ok: boolean; reason: string
     return { ok: false, reason: "Page looked like a bot wall or error page, not a product page" };
   }
   return { ok: true, reason: null };
+}
+
+// ---- URL registry + link discovery (pure) ----
+
+// Query parameters stripped from URLs before they enter the archive registry:
+// the same page with different tracking noise must be ONE archived identity.
+const STRIP_PARAM_RE = /^(utm_|mtm_|gclid|fbclid|msclkid|igshid|_ga|ref$|referrer$)/i;
+
+// Canonical identity for an archived URL: HTTPS allowlisted Lidl host, lower-
+// cased host, no hash, no tracking params, default port, capped length.
+// Returns null for anything that must not be archived. Pure, unit-testable.
+export function canonicalizeUrl(raw: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || u.username || u.password) return null;
+  if (u.port && u.port !== "443") return null;
+  if (!hostAllowed(u.hostname)) return null;
+  u.hostname = u.hostname.toLowerCase();
+  u.hash = "";
+  const keep: [string, string][] = [];
+  for (const [k, v] of u.searchParams) {
+    if (!STRIP_PARAM_RE.test(k)) keep.push([k, v]);
+  }
+  u.search = "";
+  for (const [k, v] of keep) u.searchParams.append(k, v);
+  const out = u.toString();
+  return out.length <= 2000 ? out : null;
+}
+
+// Assets that are meaningless as standalone archive targets.
+const ASSET_EXT_RE = /\.(css|m?js|png|jpe?g|webp|gif|svg|ico|bmp|avif|woff2?|ttf|otf|eot|mp4|webm|mp3|json|xml|txt|pdf|zip)(\?|$)/i;
+// Commercial/account paths are never worth archiving (and archiving a
+// checkout would be pointless — archived pages cannot submit anything).
+const NAV_DENYLIST_RE = /\/(cart|basket|checkout|payment|pay|login|signin|register|account|wishlist|my-account|logout|search|newsletter|subscribe|jobs|career|impressum|datenschutz|privacy|cookie)(\/|\?|$|\b)/i;
+
+// Internal Lidl pages linked from an archived page — candidates for the
+// discovery queue. Only allowlisted hosts, only real pages (no assets, no
+// cart/account paths), deduped, capped. Pure, unit-testable.
+export function extractArchiveLinks(html: string, baseUrl: string, cap = 12): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const m of html.matchAll(/<a\b[^>]*>/gi)) {
+    const href = m[0].match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const raw = href?.[1] ?? href?.[2];
+    if (!raw) continue;
+    let u: URL;
+    try {
+      u = new URL(raw, baseUrl);
+    } catch {
+      continue;
+    }
+    u.hash = "";
+    if (u.protocol !== "https:" || !hostAllowed(u.hostname)) continue;
+    if (ASSET_EXT_RE.test(u.pathname)) continue;
+    if (NAV_DENYLIST_RE.test(u.pathname)) continue;
+    // canonical identity: tracking params stripped so the registry keeps one
+    // row per page, not one per link variant
+    const abs = canonicalizeUrl(u.toString()) ?? u.toString();
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    out.push(abs);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
+// Backoff before a temporarily-failed URL (timeout, 429, 5xx) is retried:
+// doubled per consecutive failure, 5 min → max 24 h. Pure, unit-testable.
+export function archiveBackoffMs(failCount: number): number {
+  return Math.min(5 * 60_000 * 2 ** Math.max(0, failCount), 24 * 3_600_000);
+}
+
+// CSP for served snapshots. Passive resources (styles, images, fonts) may come
+// from any HTTPS host so the archived page still resolves its CDN assets;
+// ACTIVE capabilities (scripts, fetch/XHR) are restricted to allowlisted Lidl
+// hosts only, and the sandbox stays opaque-origin with forms/popups/top
+// navigation disabled — archived pages can never purchase, sign in, leave the
+// archive viewer or talk to third-party servers. Pure, unit-testable.
+export function buildArchiveCsp(interactive: boolean): string {
+  const lidlHosts = ARCHIVE_HOST_SUFFIXES.flatMap((s) => [`https://${s}`, `https://*.${s}`]).join(" ");
+  const passive = `img-src https: data:; style-src https: data: 'unsafe-inline'; font-src https: data:; media-src https: data:; form-action 'none'`;
+  if (!interactive) return `sandbox; default-src 'none'; ${passive}`;
+  return `sandbox allow-scripts; default-src 'none'; script-src ${lidlHosts} data:; connect-src ${lidlHosts}; ${passive}; frame-ancestors *`;
+}
+
+// Rewrites <a href> inside a stored snapshot so navigation stays inside the
+// archive: allowlisted Lidl links point at the Lidlr lookup route (which
+// serves the archived copy of the target when one exists, or an explicit
+// "unavailable" page), everything external becomes inert. Pure, unit-testable.
+export function rewriteArchiveLinks(html: string, capturedUrl: string): string {
+  return html.replace(
+    /<a\b([^>]*)\bhref\s*=\s*("|')([^"']*)\2([^>]*)>/gi,
+    (m, pre: string, _q: string, href: string, post: string) => {
+      const trimmed = href.trim();
+      if (!trimmed || trimmed === "#") return m;
+      let resolved: URL;
+      try {
+        resolved = new URL(trimmed, capturedUrl);
+      } catch {
+        return m.replace(/\bhref\s*=\s*("|')[^"']*\1/i, 'href="#"');
+      }
+      if (resolved.protocol === "https:" && hostAllowed(resolved.hostname)) {
+        const lookup = `/api/archives/lookup?u=${encodeURIComponent(resolved.toString())}`;
+        return `<a${pre}href="${lookup}"${post}>`;
+      }
+      return m.replace(/\bhref\s*=\s*("|')[^"']*\1/i, 'href="#"');
+    },
+  );
 }

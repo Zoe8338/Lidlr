@@ -4,7 +4,7 @@ import type { Metadata } from "next";
 import { prisma } from "@/lib/db";
 import { loadArchivedPage } from "@/lib/archives";
 import { BackButton } from "@/components/BackButton";
-import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
+import { countryFlag, fmtDate, fmtArchiveStamp } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 
@@ -48,7 +48,7 @@ export default async function ArchiveSnapshotPage({
       </div>
       <div className="archive-viewer-banner">
         <span>
-          Archived copy — not the live Lidl website. Captured {fmtDateTime(snap.capturedAt)} ·{" "}
+          Archived copy — not the live Lidl website. Archived: {fmtArchiveStamp(snap.capturedAt)} ·{" "}
           {countryFlag(snap.countryCode)} {snap.countryCode} · Original: <code>{snap.url}</code>
         </span>
         <Link href={`/archives/${erp}`}>All snapshots</Link>

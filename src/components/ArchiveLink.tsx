@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { countryFlag } from "@/lib/format";
+import { countryFlag, fmtArchiveStamp } from "@/lib/format";
 
 // "Archived version" trigger + in-page modal viewer for preserved Lidl product
 // pages. Reuses the shared .modal-overlay/.modal-card styling (same pattern as
@@ -11,7 +11,13 @@ import { countryFlag } from "@/lib/format";
 // has no access to Lidlr's origin. With interactive mode (ARCHIVE_INTERACTIVE=1)
 // the sandbox is relaxed to allow-scripts — galleries work like the live page,
 // but the opaque-origin sandbox still blocks cookies, forms and popups.
-export type ArchiveSnapshot = { id: string; label: string; cc: string; countryLabel: string };
+export type ArchiveSnapshot = {
+  id: string;
+  label: string;
+  cc: string;
+  countryLabel: string;
+  capturedAt: string;
+};
 
 export function ArchiveLink({
   productTitle,
@@ -96,6 +102,7 @@ export function ArchiveLink({
                   ))}
                 </select>
               </span>
+              <span className="archive-modal-facts meta">Captured {fmtArchiveStamp(current.capturedAt)}</span>
             </div>
             <div className="archive-banner">
               {interactive

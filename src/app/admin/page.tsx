@@ -9,7 +9,7 @@ import { prisma } from "@/lib/db";
 import { currentAdmin, roleCan, adminRole, type AdminRole } from "@/lib/admin";
 import { COUNTRIES } from "@/lib/lidl/catalog";
 import { enabledCountries } from "@/lib/countries";
-import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
+import { countryFlag, fmtDate, fmtDateTime, fmtArchiveStamp } from "@/lib/format";
 import { pagedJobRuns, recentJobRuns } from "@/lib/jobs";
 import {
   adminCancelJob,
@@ -40,11 +40,13 @@ import {
 } from "./productActions";
 import { adminImportParkPrice, adminMergeProducts, adminMergeSuggestion } from "./mergeActions";
 import {
-  adminArchiveMissing,
+  adminArchiveCrawl,
   adminArchiveProduct,
   adminCleanArchiveOrphans,
   adminDeleteArchive,
+  adminRecrawlStale,
   adminRetryArchive,
+  adminRetryArchiveFailures,
 } from "./archiveActions";
 import { archiveStorageBytes } from "@/lib/archives";
 import { CatalogPanel } from "./CatalogPanel";
@@ -1856,15 +1858,37 @@ async function Media({ kind, page, q, filter, sort }: { kind: string; page: numb
 // Product-page archive snapshots: capture requests, history, diagnostics and
 // storage use. Captures run as background jobs; results land here as toasts.
 async function Archives() {
-  const [rows, okCount, failedCount, unarchived] = await Promise.all([
-    prisma.pageArchive.findMany({ orderBy: { capturedAt: "desc" }, take: 50 }),
-    prisma.pageArchive.count({ where: { status: "success" } }),
-    prisma.pageArchive.count({ where: { status: "failed" } }),
-    prisma.product.count({
-      where: { listings: { some: { url: { not: null } } }, pageArchives: { none: { status: "success" } } },
-    }),
-  ]);
+  const [rows, okCount, failedCount, unarchived, knownUrls, coveredUrls, notFoundUrls, failedUrls, lastCapture, urlRows, runningArchiveJobs] =
+    await Promise.all([
+      prisma.pageArchive.findMany({ orderBy: { capturedAt: "desc" }, take: 50 }),
+      prisma.pageArchive.count({ where: { status: "success" } }),
+      prisma.pageArchive.count({ where: { status: "failed" } }),
+      prisma.product.count({
+        where: { listings: { some: { url: { not: null } } }, pageArchives: { none: { status: "success" } } },
+      }),
+      prisma.archivedUrl.count(),
+      prisma.archivedUrl.count({ where: { lastSuccessAt: { not: null } } }),
+      prisma.archivedUrl.count({ where: { notFound: true } }),
+      prisma.archivedUrl.count({ where: { notFound: false, failCount: { gt: 0 } } }),
+      prisma.pageArchive.findFirst({
+        where: { status: "success" },
+        orderBy: { capturedAt: "desc" },
+        select: { capturedAt: true },
+      }),
+      prisma.archivedUrl.findMany({
+        orderBy: [{ lastAttemptAt: "desc" }, { addedAt: "desc" }],
+        take: 25,
+        include: { _count: { select: { snapshots: true } } },
+      }),
+      prisma.jobRun.findMany({
+        where: { status: { in: ["running", "cancelling"] }, type: { startsWith: "archive" } },
+        select: { name: true, startedAt: true, progress: true },
+        orderBy: { startedAt: "desc" },
+        take: 5,
+      }),
+    ]);
   const bytes = archiveStorageBytes();
+  const pendingUrls = knownUrls - coveredUrls - notFoundUrls;
   const unarchivedSamples = unarchived
     ? await prisma.product.findMany({
         where: { listings: { some: { url: { not: null } } }, pageArchives: { none: { status: "success" } } },
@@ -1873,6 +1897,9 @@ async function Archives() {
         take: 10,
       })
     : [];
+
+  const urlStatus = (u: (typeof urlRows)[number]) =>
+    u.notFound ? "404" : u.lastSuccessAt ? "archived" : u.lastError ? `failed ×${u.failCount}` : "queued";
 
   return (
     <>
@@ -1883,23 +1910,52 @@ async function Archives() {
           <div className="meta">{(bytes / 1024 / 1024).toFixed(1)} MB on disk</div>
         </div>
         <div className="card">
-          <div className="title">Products without an archive</div>
-          <div className="meta">{unarchived} with a store page but no snapshot</div>
-          <div className="meta">capture below &darr;</div>
+          <div className="title">Known archive URLs</div>
+          <div className="meta">{knownUrls} known · {coveredUrls} archived · {pendingUrls} never archived</div>
+          <div className="meta">{notFoundUrls} known 404s · {failedUrls} temporary failures</div>
+        </div>
+        <div className="card">
+          <div className="title">Last successful capture</div>
+          <div className="meta">{lastCapture ? fmtArchiveStamp(lastCapture.capturedAt) : "—"}</div>
+          <div className="meta">{runningArchiveJobs.length ? `${runningArchiveJobs.length} archive job(s) running` : "no archive job running"}</div>
         </div>
       </div>
+
+      {runningArchiveJobs.length ? (
+        <div className="card" style={{ padding: "10px 16px", marginTop: 12 }}>
+          <div className="title">Running archive jobs</div>
+          {runningArchiveJobs.map((j) => (
+            <div key={j.name} className="meta">
+              {j.name} (started {fmtDateTime(j.startedAt)}){j.progress ? ` — ${j.progress.split("\n").slice(-1)[0]}` : ""}
+            </div>
+          ))}
+          <div className="meta">Cancel them from the Jobs tab; re-running resumes where they stopped.</div>
+        </div>
+      ) : null}
 
       <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginTop: 16 }}>
         <form action={adminArchiveProduct} className="card" style={{ padding: "12px 16px", flex: "1 1 280px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <input className="input" name="erp" placeholder="ERP number, e.g. 5713000" style={{ flex: "1 1 140px" }} required />
           <button className="button" type="submit">Archive page in all its countries</button>
         </form>
-        <form action={adminArchiveMissing} className="card" style={{ padding: "12px 16px", flex: "1 1 320px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <input className="input" type="number" name="max" min="1" max="500" defaultValue={50} style={{ width: 90 }} />
-          <button className="button" type="submit">Bulk-capture products without an archive</button>
+        <form action={adminArchiveCrawl} className="card" style={{ padding: "12px 16px", flex: "1 1 320px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <input className="input" type="number" name="max" min="1" max="50000" defaultValue={2000} style={{ width: 100 }} />
+          <button className="button" type="submit">Start archive crawl</button>
           <label className="check" style={{ flexBasis: "100%" }}>
-            <input type="checkbox" name="confirm" /> Confirm: fetches up to the limit of pages from Lidl
+            <input type="checkbox" name="confirm" /> Confirm: fetches up to the limit of pages from Lidl (never-archived pages first)
           </label>
+        </form>
+        <form action={adminRecrawlStale} className="card" style={{ padding: "12px 16px", flex: "1 1 320px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <input className="input" type="number" name="days" min="1" max="3650" defaultValue={30} style={{ width: 80 }} title="Recapture snapshots older than this" />
+          <span className="meta">days old, max</span>
+          <input className="input" type="number" name="max" min="1" max="50000" defaultValue={2000} style={{ width: 100 }} />
+          <button className="button" type="submit">Schedule recrawl</button>
+          <label className="check" style={{ flexBasis: "100%" }}>
+            <input type="checkbox" name="confirm" /> Confirm: re-archives changed pages as new historical snapshots
+          </label>
+        </form>
+        <form action={adminRetryArchiveFailures} className="card" style={{ padding: "12px 16px", display: "flex", alignItems: "center" }}>
+          <button className="button ghost" type="submit">Retry temporary failures ({failedUrls})</button>
         </form>
         <form action={adminCleanArchiveOrphans} className="card" style={{ padding: "12px 16px", display: "flex", alignItems: "center" }}>
           <button className="button ghost" type="submit">Clean orphaned archive files</button>
@@ -1918,6 +1974,58 @@ async function Archives() {
           {unarchived > unarchivedSamples.length ? ` … and ${unarchived - unarchivedSamples.length} more` : ""}
         </p>
       ) : null}
+
+      <h2 className="section">Archive URL registry</h2>
+      <p className="meta" style={{ margin: "0 0 8px" }}>
+        One canonical row per known Lidl URL — product pages (discovered by the crawler) and non-product pages
+        (discovered from links inside archived pages). Known 404 URLs are never retried by ordinary crawls; temporary
+        failures retry automatically after a backoff window.
+      </p>
+      <div className="table-scroll">
+        <table className="prices">
+          <thead>
+            <tr>
+              <th>URL</th>
+              <th>Kind</th>
+              <th>Source</th>
+              <th>Status</th>
+              <th>Snapshots</th>
+              <th>Last attempt</th>
+            </tr>
+          </thead>
+          <tbody>
+            {urlRows.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="empty">No URLs registered yet — they appear as products are crawled.</td>
+              </tr>
+            ) : (
+              urlRows.map((u) => {
+                const st = urlStatus(u);
+                return (
+                  <tr key={u.id} className={st === "archived" ? "" : "media-unclaimed"}>
+                    <td style={{ maxWidth: 340, overflowWrap: "anywhere" }}>
+                      <Link href={`/archives/u/${u.id}`}>{u.url}</Link>
+                      {u.erpNumber ? <span className="meta"> · <Link href={`/products/${u.erpNumber}`}>{u.erpNumber}</Link></span> : null}
+                    </td>
+                    <td>{u.kind}</td>
+                    <td>{u.source}</td>
+                    <td>
+                      <span
+                        className="badge"
+                        style={{ color: st === "archived" ? "#1a7f37" : st === "404" || st.startsWith("failed") ? "crimson" : "var(--muted)" }}
+                      >
+                        {st}
+                      </span>
+                    </td>
+                    <td>{u._count.snapshots}</td>
+                    <td>{u.lastAttemptAt ? fmtDateTime(u.lastAttemptAt) : ""}</td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
 
       <h2 className="section">Snapshots</h2>
       <div className="table-scroll">

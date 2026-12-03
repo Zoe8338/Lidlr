@@ -7,7 +7,7 @@ import { classifyProduct } from "../classify.ts";
 import { ensureBrandForSlug } from "../taxonomy.ts";
 import { ingestSourceCategory } from "../sourcecategories.ts";
 import { localeToLang, sourceHash } from "../langs.ts";
-import { archiveProductPages } from "../archives.ts";
+import { archiveProductPages, ensureArchivedUrl } from "../archives.ts";
 
 const prisma = new PrismaClient();
 
@@ -36,7 +36,7 @@ export type CrawlSummary = {
 // Product-page archive pass per crawled country (bounded, polite — the whole
 // catalog drains over a few daily runs; see the README's archive section).
 // 0 disables it.
-const ARCHIVE_PER_CRAWL = Math.max(0, Number(process.env.ARCHIVE_PER_CRAWL || 25));
+const ARCHIVE_PER_CRAWL = Math.max(0, Number(process.env.ARCHIVE_PER_CRAWL || 2000));
 
 // per-brand/keyword cap; large storefronts (DE/UK) can return >1000 items for
 // a single brand keyword, so this must stay comfortably above numFound
@@ -209,6 +209,25 @@ async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: b
     update: data,
     create: { erpNumber: item.erpNumber, countryCode: cc.code, ...data },
   });
+
+  // archival integration: the moment a product's store page is saved, its URL
+  // goes into the archive registry (never-archived pages are captured first
+  // by the next archive pass). One cheap idempotent upsert — product
+  // ingestion never waits for or depends on the capture itself, and failures
+  // here are swallowed: the reconcile pass re-creates any missing rows.
+  if (data.url) {
+    try {
+      await ensureArchivedUrl({
+        url: data.url,
+        erpNumber: item.erpNumber,
+        countryCode: cc.code,
+        kind: "product",
+        source: "crawl",
+      });
+    } catch {
+      // archival queueing must never break product discovery
+    }
+  }
 
   await prisma.snapshot.create({
     data: {

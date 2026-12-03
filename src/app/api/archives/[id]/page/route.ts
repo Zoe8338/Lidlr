@@ -1,9 +1,10 @@
+import { buildArchiveCsp } from "@/lib/archiveSanitize";
 import { loadArchivedPage } from "@/lib/archives";
 import { hit, limited429, clientIpFromHeaders } from "@/lib/ratelimit";
 
 export const dynamic = "force-dynamic";
 
-// Serves one archived Lidl product page (sanitized snapshot HTML).
+// Serves one archived Lidl page (sanitized snapshot HTML).
 //
 // Isolation model: the response carries `Content-Security-Policy: sandbox`
 // WITHOUT allow-same-origin, so even though this route lives on the Lidlr
@@ -12,18 +13,14 @@ export const dynamic = "force-dynamic";
 // iframes add sandbox="" (or sandbox="allow-scripts") on top.
 //
 // ARCHIVE_INTERACTIVE=1: snapshots keep the page's own scripts so galleries
-// work like the live site. The CSP then grants allow-scripts + script/connect
-// sources but keeps the sandbox opaque-origin and sets form-action 'none' and
-// no allow-forms/allow-popups/allow-top-navigation, so archived pages can
-// never submit orders, sign in or open windows. Snapshots captured with
-// scripts stay inert when served with ARCHIVE_INTERACTIVE off: the strict
-// sandbox denies script execution regardless of stored markup.
+// work like the live site. The sandbox stays opaque-origin; scripts and
+// fetch/XHR are restricted to allowlisted Lidl hosts, forms and popups are
+// disabled — archived pages can never purchase, sign in, navigate outside
+// the archive or talk to third-party servers (buildArchiveCsp). Snapshots
+// captured with scripts stay inert when served with ARCHIVE_INTERACTIVE off:
+// the strict sandbox denies script execution regardless of stored markup.
 const INTERACTIVE = process.env.ARCHIVE_INTERACTIVE === "1";
-
-const CSP_STATIC =
-  "sandbox; default-src 'none'; img-src https: data:; style-src https: data: 'unsafe-inline'; font-src https: data:; media-src https: data:";
-const CSP_INTERACTIVE =
-  "sandbox allow-scripts; default-src 'none'; script-src https: data:; img-src https: data:; style-src https: data: 'unsafe-inline'; font-src https: data:; media-src https: data:; connect-src https:; form-action 'none'; frame-ancestors *";
+const CSP = buildArchiveCsp(INTERACTIVE);
 
 export async function GET(
   req: Request,
@@ -44,7 +41,7 @@ export async function GET(
   return new Response(page.html, {
     headers: {
       "content-type": "text/html; charset=utf-8",
-      "content-security-policy": INTERACTIVE ? CSP_INTERACTIVE : CSP_STATIC,
+      "content-security-policy": CSP,
       "cache-control": "public, max-age=3600",
       "x-content-type-options": "nosniff",
       "content-disposition": "inline",
