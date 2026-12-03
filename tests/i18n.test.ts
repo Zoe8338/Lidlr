@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { en, dictFor, t, type TranslationKey } from "../src/lib/i18n/dictionaries.ts";
-import { UI_LANGUAGES, isUiLanguage, normalizeUiLanguage, translationRoute, localeToLang } from "../src/lib/langs.ts";
+import { UI_LANGUAGES, isUiLanguage, normalizeUiLanguage, translationRoute, localeToLang, resolveSourceLang } from "../src/lib/langs.ts";
+import { COUNTRIES } from "../src/lib/lidl/catalog.ts";
 
 // Interface-localization tests: every supported UI language must have a
 // complete dictionary (no missing keys — a missing key would render the
@@ -99,5 +100,44 @@ describe("translation routes (Mozilla registry snapshot)", () => {
   it("localeToLang strips region subtags", () => {
     assert.equal(localeToLang("pt_PT"), "pt");
     assert.equal(localeToLang("cs-CZ"), "cs");
+  });
+});
+
+describe("source-language resolution (country code vs locale vs language)", () => {
+  it("resolves every enabled Lidl country code to its storefront language", () => {
+    for (const c of COUNTRIES.filter((c) => c.enabled)) {
+      const expected = localeToLang(c.locale);
+      assert.equal(resolveSourceLang(c.code), expected, `country ${c.code} should resolve to ${expected}`);
+    }
+  });
+
+  it("resolves the confirmed problem countries correctly", () => {
+    assert.equal(resolveSourceLang("AT"), "de");
+    assert.equal(resolveSourceLang("BE"), "fr");
+    assert.equal(resolveSourceLang("GR"), "el");
+    assert.equal(resolveSourceLang("IE"), "en");
+    assert.equal(resolveSourceLang("LU"), "de");
+    assert.equal(resolveSourceLang("SI"), "sl");
+    assert.equal(resolveSourceLang("CY"), "en");
+    assert.equal(resolveSourceLang("MT"), "en");
+  });
+
+  it("converts locales, preserves language codes, and never guesses unknowns", () => {
+    assert.equal(resolveSourceLang("pt-PT"), "pt");
+    assert.equal(resolveSourceLang("de_AT"), "de");
+    assert.equal(resolveSourceLang("de"), "de");
+    assert.equal(resolveSourceLang("cs"), "cs");
+    assert.equal(resolveSourceLang("el"), "el");
+    assert.equal(resolveSourceLang("pt"), "pt");
+  });
+
+  it("returns null for unknown values so original text is kept instead of mis-translated", () => {
+    assert.equal(resolveSourceLang("xx"), null);
+    assert.equal(resolveSourceLang("zz"), null);
+    assert.equal(resolveSourceLang("not-a-code"), null);
+    assert.equal(resolveSourceLang(""), null);
+    assert.equal(resolveSourceLang("   "), null);
+    assert.equal(resolveSourceLang(null), null);
+    assert.equal(resolveSourceLang(undefined), null);
   });
 });

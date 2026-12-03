@@ -4,7 +4,10 @@ import { COUNTRIES } from "@/lib/lidl/catalog";
 import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
 import { recentJobRuns } from "@/lib/jobs";
 import { recentTranslationActivity, pairHealthMatrix } from "@/lib/trdiag";
+import { summarizeTranslationEvents, growthByDay } from "@/lib/trstats";
 import { UI_LANGUAGES, uiLanguageLabel } from "@/lib/langs";
+import { dictFor } from "@/lib/i18n/dictionaries";
+import { displayLang } from "@/lib/display";
 import HealthPanel from "./HealthPanel";
 import { JobRunsTable } from "./JobRunsTable";
 
@@ -82,96 +85,114 @@ function Section({ title, children, id }: { title: string; children: React.React
 // Read-only operational dashboard. Every number comes from the database or
 // live service state — nothing is sampled, invented, or triggered by viewing
 // this page.
+//
+// Every statistics group loads independently: a rejection in one query (or in
+// the translation diagnostics) degrades only its own section, is logged with
+// context, and is surfaced in a banner — it can never blank the whole
+// dashboard.
 export async function Overview({ range }: { range: number }) {
+  const tr = dictFor(await displayLang());
   const days = RANGES.includes(range as (typeof RANGES)[number]) ? range : 30;
   const since = new Date(Date.now() - days * 86400000);
   const prevSince = new Date(since.getTime() - days * 86400000);
 
-  const [
-    products,
-    listings,
-    addedNow,
-    addedPrev,
-    updatedNow,
-    updatedPrev,
-    removedNow,
-    growthRows,
-    crawlRuns,
-    crawlAgg,
-    lastGoodCrawl,
-    trByStatus,
-    trRecentPairs,
-    pairMatrix,
-    tr,
-    listingsByCountry,
-    countries,
-    manualsProducts,
-    jobsRunning,
-    jobsFailed,
-    runs,
-    users,
-    trackings,
-    leaflets,
-  ] = await Promise.all([
-    prisma.product.count(),
-    prisma.listing.count(),
-    prisma.product.count({ where: { firstSeen: { gte: since } } }),
-    prisma.product.count({ where: { firstSeen: { gte: prevSince, lt: since } } }),
-    prisma.product.count({ where: { lastSeen: { gte: since } } }),
-    prisma.product.count({ where: { lastSeen: { gte: prevSince, lt: since } } }),
-    prisma.product.count({ where: { removed: true } }),
-    prisma.$queryRaw<{ d: string; n: number }[]>`
-      SELECT date(firstSeen / 1000, 'unixepoch') AS d, COUNT(*) AS n
-      FROM Product WHERE firstSeen >= ${since.getTime()} GROUP BY d ORDER BY d`,
-    prisma.crawlRun.findMany({ where: { startedAt: { gte: since } }, orderBy: { startedAt: "desc" }, take: 10 }),
-    prisma.crawlRun.aggregate({
-      where: { startedAt: { gte: since } },
-      _count: true,
-      _sum: { newItems: true, priceChanges: true, errors: true },
-    }),
-    prisma.crawlRun.findFirst({ where: { finishedAt: { not: null }, errors: 0 }, orderBy: { finishedAt: "desc" }, select: { finishedAt: true } }),
-    prisma.translationEvent.groupBy({ by: ["status"], where: { at: { gte: since } }, _count: true, _sum: { chars: true, durationMs: true } }),
-    prisma.translationEvent.groupBy({
-      by: ["sourceLang", "targetLang"],
-      where: { at: { gte: since } },
-      _count: true,
-      orderBy: [{ _count: { sourceLang: "desc" } }],
-      take: 8,
-    }),
-    pairHealthMatrix(),
-    recentTranslationActivity(),
-    prisma.listing.groupBy({ by: ["countryCode"], _count: true }),
-    prisma.country.findMany({ select: { code: true, lastCrawledAt: true, lastLeafletAt: true } }),
-    prisma.manual.groupBy({ by: ["erpNumber"], _count: true }),
-    prisma.jobRun.count({ where: { status: "running" } }),
-    prisma.jobRun.count({ where: { status: "failed", startedAt: { gte: since } } }),
-    recentJobRuns(8),
-    prisma.user.count(),
-    prisma.tracking.count(),
-    prisma.leaflet.count(),
+  const failedSections = new Set<string>();
+  const settled = async <T,>(section: string, promise: Promise<T>, fallback: T): Promise<T> => {
+    try {
+      return await promise;
+    } catch (e) {
+      console.warn(`[admin/overview] statistics for "${section}" failed:`, e instanceof Error ? e.message : e);
+      failedSections.add(section);
+      return fallback;
+    }
+  };
+
+  // ---- catalog ------------------------------------------------------------
+  const [products, listings, addedNow, addedPrev, updatedNow, updatedPrev, removedNow, growthRows] = await Promise.all([
+    settled("catalog", prisma.product.count(), 0),
+    settled("catalog", prisma.listing.count(), 0),
+    settled("catalog", prisma.product.count({ where: { firstSeen: { gte: since } } }), 0),
+    settled("catalog", prisma.product.count({ where: { firstSeen: { gte: prevSince, lt: since } } }), 0),
+    settled("catalog", prisma.product.count({ where: { lastSeen: { gte: since } } }), 0),
+    settled("catalog", prisma.product.count({ where: { lastSeen: { gte: prevSince, lt: since } } }), 0),
+    settled("catalog", prisma.product.count({ where: { removed: true } }), 0),
+    settled(
+      "catalog",
+      prisma.$queryRaw<{ d: string; n: bigint }[]>`
+        SELECT date(firstSeen / 1000, 'unixepoch') AS d, CAST(COUNT(*) AS INTEGER) AS n
+        FROM Product WHERE firstSeen >= ${since.getTime()} GROUP BY d ORDER BY d`,
+      [],
+    ),
+  ]);
+  const growth = growthByDay(growthRows);
+
+  // ---- crawling -----------------------------------------------------------
+  const [crawlRuns, crawlAgg, lastGoodCrawl] = await Promise.all([
+    settled("crawling", prisma.crawlRun.findMany({ where: { startedAt: { gte: since } }, orderBy: { startedAt: "desc" }, take: 10 }), []),
+    settled(
+      "crawling",
+      prisma.crawlRun.aggregate({
+        where: { startedAt: { gte: since } },
+        _count: true,
+        _sum: { newItems: true, priceChanges: true, errors: true },
+      }),
+      { _count: 0, _sum: { newItems: null, priceChanges: null, errors: null } },
+    ),
+    settled(
+      "crawling",
+      prisma.crawlRun.findFirst({ where: { finishedAt: { not: null }, errors: 0 }, orderBy: { finishedAt: "desc" }, select: { finishedAt: true } }),
+      null,
+    ),
   ]);
 
-  const completeness = await Promise.all([
-    prisma.product.count({ where: { description: { not: null } } }),
-    prisma.product.count({ where: { specs: { not: null } } }),
-    prisma.product.count({ where: { storedImages: { not: null } } }),
-    prisma.product.count({ where: { brandId: { not: null } } }),
-    prisma.product.count({ where: { categories: { some: {} } } }),
-    prisma.product.count({ where: { ians: { not: null } } }),
+  // ---- translation --------------------------------------------------------
+  const [trByStatus, trRecentPairs, pairMatrix, trLive] = await Promise.all([
+    settled(
+      "translation",
+      prisma.translationEvent.groupBy({ by: ["status"], where: { at: { gte: since } }, _count: true, _sum: { chars: true, durationMs: true } }),
+      [],
+    ),
+    settled(
+      "translation",
+      prisma.translationEvent.groupBy({
+        by: ["sourceLang", "targetLang"],
+        where: { at: { gte: since } },
+        _count: true,
+        orderBy: [{ _count: { sourceLang: "desc" } }],
+        take: 8,
+      }),
+      [],
+    ),
+    settled("translation", pairHealthMatrix(), []),
+    settled("translation", Promise.resolve(recentTranslationActivity()), null),
+  ]);
+  const trSummary = summarizeTranslationEvents(trByStatus);
+
+  // ---- coverage / completeness / system -----------------------------------
+  const [listingsByCountry, countries, manualsProducts, jobsRunning, jobsFailed, runs, users, trackings, leaflets, completeness] = await Promise.all([
+    settled("coverage", prisma.listing.groupBy({ by: ["countryCode"], _count: true }), []),
+    settled("coverage", prisma.country.findMany({ select: { code: true, lastCrawledAt: true, lastLeafletAt: true } }), []),
+    settled("completeness", prisma.manual.groupBy({ by: ["erpNumber"], _count: true }), []),
+    settled("jobs", prisma.jobRun.count({ where: { status: "running" } }), 0),
+    settled("jobs", prisma.jobRun.count({ where: { status: "failed", startedAt: { gte: since } } }), 0),
+    settled("jobs", recentJobRuns(8), []),
+    settled("users", prisma.user.count(), 0),
+    settled("users", prisma.tracking.count(), 0),
+    settled("catalog", prisma.leaflet.count(), 0),
+    settled(
+      "completeness",
+      Promise.all([
+        prisma.product.count({ where: { description: { not: null } } }),
+        prisma.product.count({ where: { specs: { not: null } } }),
+        prisma.product.count({ where: { storedImages: { not: null } } }),
+        prisma.product.count({ where: { brandId: { not: null } } }),
+        prisma.product.count({ where: { categories: { some: {} } } }),
+        prisma.product.count({ where: { ians: { not: null } } }),
+      ]),
+      [0, 0, 0, 0, 0, 0],
+    ),
   ]);
   const [withDesc, withSpecs, withImages, withBrand, withCategory, withIans] = completeness;
-
-  const evCount = (s: string) => trByStatus.find((r) => r.status === s)?._count ?? 0;
-  const evChars = (s: string) => trByStatus.find((r) => r.status === s)?._sum.chars ?? 0;
-  const evAvgMs = (s: string) => {
-    const r = trByStatus.find((x) => x.status === s);
-    if (!r || !r._count || !r._sum.durationMs) return null;
-    return Math.round(r._sum.durationMs / r._count);
-  };
-  const trTotal = trByStatus.reduce((a, r) => a + r._count, 0);
-  const trOk = evCount("ok") + evCount("cache");
-  const trFailed = evCount("failed") + evCount("timeout");
-  const trUnsupported = evCount("unsupported") + evCount("no_route");
 
   const listingsByCode = new Map(listingsByCountry.map((r) => [r.countryCode, r._count]));
   const stateByCode = new Map(countries.map((c) => [c.code, c]));
@@ -182,9 +203,10 @@ export async function Overview({ range }: { range: number }) {
     const rows = pairMatrix.filter((p) => p.to === to);
     return {
       to,
-      direct: rows.filter((r) => r.route === "direct" && r.ready).length,
-      pivot: rows.filter((r) => r.route === "pivot" && r.ready).length,
-      none: rows.filter((r) => r.route === "none" || !r.ready).length,
+      direct: rows.filter((r) => r.route === "direct" && r.state === "ready").length,
+      pivot: rows.filter((r) => r.route === "pivot" && r.state === "ready").length,
+      notLoaded: rows.filter((r) => r.state === "not_loaded" || r.state === "loading").length,
+      noRoute: rows.filter((r) => r.state === "no_route" || r.state === "unsupported").length,
       sources: rows.length,
     };
   });
@@ -192,8 +214,15 @@ export async function Overview({ range }: { range: number }) {
 
   return (
     <>
+      {failedSections.size > 0 ? (
+        <div className="card" style={{ padding: "10px 14px", marginBottom: 12, borderColor: "#b58105" }}>
+          <span style={{ color: "#b58105" }}>⚠</span>{" "}
+          <span className="meta">{tr("admin.statsUnavailable", { sections: [...failedSections].join(", ") })}</span>
+        </div>
+      ) : null}
+
       <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 12 }}>
-        <span className="meta">Period:</span>
+        <span className="meta">{tr("admin.period")}:</span>
         {RANGES.map((r) => (
           <Link
             key={r}
@@ -201,39 +230,39 @@ export async function Overview({ range }: { range: number }) {
             className="badge"
             style={r === days ? { background: "var(--accent)", color: "var(--on-accent, #fff)" } : undefined}
           >
-            last {r} days
+            {tr("admin.lastDays", { days: r })}
           </Link>
         ))}
-        <span className="meta">· read-only — viewing this page never starts a job</span>
+        <span className="meta">· {tr("admin.readonly")}</span>
       </div>
 
       <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))" }}>
-        <Kpi label="Products" value={products} sub={`${removedNow} marked removed`} href="/admin?tab=products" />
-        <Kpi label="Listings" value={listings} sub="product × country rows" />
-        <Kpi label="New products" value={addedNow} sub={`prev period: ${addedPrev}`} />
-        <Kpi label="Updated products" value={updatedNow} sub={`prev period: ${updatedPrev}`} />
-        <Kpi label="Crawl runs" value={crawlAgg._count} sub={`${crawlAgg._sum.errors ?? 0} page errors · prev period n/a`} href="/admin?tab=jobs" />
+        <Kpi label={tr("admin.kpi.products")} value={products} sub={`${removedNow} removed`} href="/admin?tab=products" />
+        <Kpi label={tr("admin.kpi.listings")} value={listings} sub="product × country rows" />
+        <Kpi label={tr("admin.kpi.newProducts")} value={addedNow} sub={tr("admin.prevPeriod", { n: addedPrev })} />
+        <Kpi label={tr("admin.kpi.updatedProducts")} value={updatedNow} sub={tr("admin.prevPeriod", { n: updatedPrev })} />
+        <Kpi label={tr("admin.kpi.crawlRuns")} value={crawlAgg._count} sub={`${crawlAgg._sum.errors ?? 0} page errors`} href="/admin?tab=jobs" />
         <Kpi
-          label="Translation requests"
-          value={trTotal}
-          sub={`${trOk} ok · ${trFailed} failed · ${trUnsupported} unsupported`}
-          warn={trFailed > 0 && trOk === 0 && trTotal > 0}
+          label={tr("admin.kpi.trRequests")}
+          value={trSummary.total}
+          sub={`${trSummary.successful} ok · ${trSummary.failed} failed · ${trSummary.unsupported} unsupported`}
+          warn={trSummary.failed > 0 && trSummary.successful === 0 && trSummary.total > 0}
           href="/admin?tab=system"
         />
-        <Kpi label="Cache hits" value={evCount("cache")} sub={trTotal ? `hit rate ${pct(evCount("cache"), trTotal)}` : undefined} />
-        <Kpi label="Failed jobs" value={jobsFailed} sub={`${jobsRunning} running now`} warn={jobsFailed > 0} href="/admin?tab=jobs" />
-        <Kpi label="Users" value={users} href="/admin?tab=users" />
-        <Kpi label="Trackings" value={trackings} />
-        <Kpi label="Leaflets" value={leaflets} href="/admin?tab=leaflets" />
+        <Kpi label={tr("admin.kpi.cacheHits")} value={trSummary.counts.cache} sub={trSummary.cacheHitRatePct != null ? `hit rate ${trSummary.cacheHitRatePct}%` : undefined} />
+        <Kpi label={tr("admin.kpi.failedJobs")} value={jobsFailed} sub={`${jobsRunning} running now`} warn={jobsFailed > 0} href="/admin?tab=jobs" />
+        <Kpi label={tr("admin.users")} value={users} href="/admin?tab=users" />
+        <Kpi label={tr("admin.kpi.trackings")} value={trackings} />
+        <Kpi label={tr("admin.kpi.leaflets")} value={leaflets} href="/admin?tab=leaflets" />
       </div>
 
-      <Section title="Catalog growth" id="growth">
+      <Section title={tr("admin.sectionGrowth")} id="growth">
         <div className="card" style={{ padding: 14 }}>
-          <DailyBars data={dayBuckets(growthRows, since)} color="var(--accent, #2563eb)" label={`New products per day (last ${days} days, total ${growthRows.reduce((a, r) => a + r.n, 0)})`} />
+          <DailyBars data={dayBuckets(growth, since)} color="var(--accent, #2563eb)" label={`New products per day (last ${days} days, total ${growth.reduce((a, r) => a + r.n, 0)})`} />
         </div>
       </Section>
 
-      <Section title="Crawling activity" id="crawling">
+      <Section title={tr("admin.sectionCrawling")} id="crawling">
         <div className="card" style={{ padding: 14, marginBottom: 10 }}>
           <DailyBars
             data={dayBuckets(
@@ -274,14 +303,18 @@ export async function Overview({ range }: { range: number }) {
         )}
       </Section>
 
-      <Section title="On-demand translation activity" id="translation">
+      <Section title={tr("admin.sectionTranslation")} id="translation">
         <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))" }}>
-          <Kpi label="Requests (period)" value={trTotal} sub={`${evChars("ok") + evChars("cache")} chars translated`} />
-          <Kpi label="Successful" value={trOk} sub={evAvgMs("ok") ? `avg ${evAvgMs("ok")}ms` : undefined} />
-          <Kpi label="Cache hits" value={evCount("cache")} sub={trTotal ? `${pct(evCount("cache"), trTotal)} hit rate` : undefined} />
-          <Kpi label="Failed / timeout" value={trFailed} warn={trFailed > 0} />
-          <Kpi label="Unsupported pairs" value={trUnsupported} warn={trUnsupported > 0} />
-          <Kpi label="Session stats (since restart)" value={tr.ok + tr.cacheHits} sub={`${tr.cacheHits} cache · ${tr.failures} failed · ${tr.noRoute} no route`} />
+          <Kpi label="Requests (period)" value={trSummary.total} sub={`${trSummary.charsTranslated} chars translated`} />
+          <Kpi label="Successful" value={trSummary.successful} sub={trSummary.avgSuccessfulMs != null ? `avg ${trSummary.avgSuccessfulMs}ms` : undefined} />
+          <Kpi label="Cache hits" value={trSummary.counts.cache} sub={trSummary.cacheHitRatePct != null ? `${trSummary.cacheHitRatePct}% hit rate` : undefined} />
+          <Kpi label="Failed / timeout" value={trSummary.failed} warn={trSummary.failed > 0} />
+          <Kpi label="Unsupported pairs" value={trSummary.unsupported} warn={trSummary.unsupported > 0} />
+          <Kpi
+            label="Session stats (since restart)"
+            value={trLive ? trLive.ok + trLive.cacheHits : "—"}
+            sub={trLive ? `${trLive.cacheHits} cache · ${trLive.failures} failed · ${trLive.noRoute} no route` : "translation diagnostics unavailable"}
+          />
         </div>
         {trRecentPairs.length ? (
           <>
@@ -297,17 +330,20 @@ export async function Overview({ range }: { range: number }) {
         ) : (
           <p className="meta" style={{ marginTop: 8 }}>No translation requests in this period — visitors see original text until content is translated on demand.</p>
         )}
-        {tr.lastError ? <p className="meta" style={{ color: "crimson", marginTop: 8 }}>Last service error: {tr.lastError}</p> : null}
+        {trLive?.lastError ? <p className="meta" style={{ color: "crimson", marginTop: 8 }}>Last service error: {trLive.lastError}</p> : null}
         <h3 style={{ margin: "18px 0 6px" }}>Pair availability (source storefronts → website languages)</h3>
-        <p className="meta">“Direct” counts source languages with a working directional model; “pivot” needs both English legs. Detail and real inference tests: Jobs tab → Translation pair test.</p>
+        <p className="meta">
+          “Direct”/“Pivot” count source languages whose route is ready for inference right now. “Not loaded” pairs are supported but their model is not resident yet — the sidecar loads it on first use, so they are not failures. Detail and real inference tests: Jobs tab → Translation pair test.
+        </p>
         <div style={{ overflowX: "auto" }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 480 }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 560 }}>
             <thead>
               <tr className="meta" style={{ textAlign: "left" }}>
                 <th style={{ padding: 6 }}>Website language</th>
-                <th style={{ padding: 6 }}>Direct</th>
-                <th style={{ padding: 6 }}>Pivot</th>
-                <th style={{ padding: 6 }}>No route / not ready</th>
+                <th style={{ padding: 6 }}>Direct ready</th>
+                <th style={{ padding: 6 }}>Pivot ready</th>
+                <th style={{ padding: 6 }}>Supported, not loaded</th>
+                <th style={{ padding: 6 }}>No route / unsupported</th>
                 <th style={{ padding: 6 }}>Recently used</th>
               </tr>
             </thead>
@@ -317,7 +353,8 @@ export async function Overview({ range }: { range: number }) {
                   <td style={{ padding: 6 }}>{uiLanguageLabel(r.to)}</td>
                   <td style={{ padding: 6 }}>{r.direct}/{r.sources}</td>
                   <td style={{ padding: 6 }}>{r.pivot}</td>
-                  <td style={{ padding: 6, color: r.none ? "crimson" : undefined }}>{r.none}</td>
+                  <td style={{ padding: 6 }}>{r.notLoaded}</td>
+                  <td style={{ padding: 6, color: r.noRoute ? "crimson" : undefined }}>{r.noRoute}</td>
                   <td style={{ padding: 6 }}>{[...recentPairKey].some((k) => k.endsWith(`>${r.to}`)) ? "yes" : "—"}</td>
                 </tr>
               ))}
@@ -326,7 +363,7 @@ export async function Overview({ range }: { range: number }) {
         </div>
       </Section>
 
-      <Section title="Country & listing coverage" id="coverage">
+      <Section title={tr("admin.sectionCoverage")} id="coverage">
         <div style={{ overflowX: "auto" }}>
           <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 420 }}>
             <thead>
@@ -354,7 +391,7 @@ export async function Overview({ range }: { range: number }) {
         </div>
       </Section>
 
-      <Section title="Product data completeness" id="completeness">
+      <Section title={tr("admin.sectionCompleteness")} id="completeness">
         <p className="meta" style={{ marginBottom: 8 }}>
           Original source-field coverage only — untranslated products are not a defect, text is translated on demand.
         </p>
@@ -369,11 +406,21 @@ export async function Overview({ range }: { range: number }) {
         </div>
       </Section>
 
-      <Section title="System health" id="health">
-        <HealthPanel />
+      <Section title={tr("admin.sectionHealth")} id="health">
+        <HealthPanel
+          labels={{
+            db: tr("admin.health.db"),
+            storage: tr("admin.health.storage"),
+            translate: tr("admin.health.translate"),
+            mail: tr("admin.health.mail"),
+            jobs: tr("admin.health.jobs"),
+            refresh: tr("admin.health.refresh"),
+            checking: tr("admin.health.checking"),
+          }}
+        />
       </Section>
 
-      <Section title="Recent background jobs" id="jobs">
+      <Section title={tr("admin.sectionJobs")} id="jobs">
         <JobRunsTable runs={runs} />
       </Section>
     </>

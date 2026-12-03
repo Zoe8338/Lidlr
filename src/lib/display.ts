@@ -8,7 +8,7 @@
 // down, unsupported pair) fall back to the ORIGINAL text.
 import { translateForDisplay } from "./translate";
 import { getLocale } from "./i18n/locale";
-import { langForCountry, localeToLang } from "./langs";
+import { resolveSourceLang } from "./langs";
 import { isUiLanguage } from "./langs";
 
 export { LOCALE_COOKIE } from "./i18n/locale";
@@ -32,10 +32,17 @@ export async function translateDisplayMap(items: DisplayItem[], lang: string): P
   if (!usable.length) return out;
   const target = isUiLanguage(lang) ? lang : "en";
 
-  // group by source language so each batch is one translateMany call
+  // group by resolved source language so each batch is one translateMany call.
+  // Items whose source language cannot be determined are never machine-
+  // translated — a guessed source would pipe text through the wrong model —
+  // so they keep their original text.
   const byLang = new Map<string, DisplayItem[]>();
   for (const item of usable) {
-    const from = localeToLang(item.from) || langForCountry(item.from) || "en";
+    const from = resolveSourceLang(item.from);
+    if (!from) {
+      out.set(item.key, item.text);
+      continue;
+    }
     const list = byLang.get(from) ?? [];
     list.push(item);
     byLang.set(from, list);
@@ -100,8 +107,10 @@ function packChunks(text: string): string[] {
 export async function translateLongText(text: string, from: string, lang: string): Promise<string | null> {
   const trimmed = (text ?? "").trim();
   if (!trimmed) return null;
+  const source = resolveSourceLang(from);
+  if (!source) return null;
   const chunks = packChunks(trimmed);
-  const results = await translateForDisplay(chunks.map((c) => ({ text: c, from })), lang);
+  const results = await translateForDisplay(chunks.map((c) => ({ text: c, from: source })), lang);
   if (results.some((r) => !r || !r.trim())) return null;
   return chunks.map((_, i) => results[i]!.trim()).join("\n\n");
 }

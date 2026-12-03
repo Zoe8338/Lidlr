@@ -19,6 +19,8 @@ process.env.TRANSLATE_TARGET = "en";
 // keep the circuit breaker out of the way in mocked tests (individual test
 // scenarios deliberately produce long runs of transient failures)
 process.env.TRANSLATION_BREAKER_THRESHOLD = "1000";
+// model-loading poll interval — keep lazy-load retries fast in tests
+process.env.TRANSLATION_MODEL_LOADING_POLL_MS = "50";
 
 type Json = Record<string, unknown>;
 type MockResponse = { status: number; body: Json };
@@ -58,6 +60,13 @@ let translateMode: "ok" | "unavailable" | "malformed" | "unsupported" | "server-
 let inflight = 0;
 let maxInflight = 0;
 
+// lazy-loading simulation: pairs the sidecar does NOT list in /v1/languages
+// (not resident) but will start loading on first /v1/translate — answering
+// 503 model_loading until the model is "downloaded", then serving normally.
+// Maps "from-to" -> how many 503s to answer before the model becomes ready.
+const lazyPairs = new Map<string, number>();
+let lazyLoadingResponses = 0;
+
 function mockResponse(status: number, body: Json): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
@@ -78,6 +87,27 @@ async function mockFetch(url: string | URL | Request, init?: RequestInit): Promi
     if (translateMode === "unavailable") throw new Error("connect ECONNREFUSED");
     if (translateMode === "malformed") return mockResponse(200, { unexpected: "shape" });
     if (translateMode === "server-error") return mockResponse(503, { error: { code: "busy" } });
+    const listed = MOCK_LANGS.pairs.some((p) => p.from === body.from && p.to === body.to);
+    const lazyKey = `${body.from}-${body.to}`;
+    if (!listed && lazyPairs.has(lazyKey)) {
+      // supported but not resident: the sidecar lazy-loads it
+      const remaining = lazyPairs.get(lazyKey)!;
+      if (remaining > 0) {
+        lazyPairs.set(lazyKey, remaining - 1);
+        lazyLoadingResponses++;
+        return mockResponse(503, { error: { code: "model_loading", message: "model is being downloaded and loaded" } });
+      }
+      // model ready — it now shows up in /v1/languages like any resident pair
+      MOCK_LANGS.pairs.push({
+        from: body.from,
+        to: body.to,
+        architecture: "base-memory",
+        releaseStatus: "release",
+        modelVersion: "1.0",
+        ready: true,
+      });
+      lazyPairs.delete(lazyKey);
+    }
     if (!MOCK_LANGS.pairs.some((p) => p.from === body.from && p.to === body.to)) {
       return mockResponse(404, { error: { code: "unsupported_pair" } });
     }
@@ -495,6 +525,72 @@ describe("directional pair routing (direct + English pivot)", () => {
     assert.notEqual(r.status, "ok");
     MOCK_LANGS.pairs = prev;
     await serviceLanguages(true);
+  });
+});
+
+describe("lazy model loading (supported-but-unresident pairs)", () => {
+  const runId = Date.now();
+
+  it("never classifies a supported but unloaded model as unsupported", async () => {
+    translateMode = "ok";
+    lazyPairs.clear();
+    await serviceLanguages(true);
+    translateCalls = [];
+    // nl->en is a known Mozilla pair but the sidecar has not loaded it yet:
+    // /v1/languages does not list it and /v1/translate answers unsupported_pair
+    const r = await translateOne(`Batterij compact ${runId}`, "nl", "en");
+    assert.equal(r.result, null);
+    assert.equal(r.status, "unsupported");
+  });
+
+  it("lazy-loads the pair on first use and caches under the discovered model version", async () => {
+    lazyPairs.set("nl-en", 1);
+    await serviceLanguages(true);
+    const text = `Batterijpack compact ${runId}`;
+    const r = await translateOne(text, "nl", "en");
+    assert.equal(r.status, "ok");
+    assert.equal(r.route, "direct");
+    assert.equal(r.result, EXPECTED("nl", text));
+    assert.equal(lazyLoadingResponses >= 1, true);
+    // the result is now cached — the pair is resident and listed with a version
+    const again = await translateOne(text, "nl", "en");
+    assert.equal(again.status, "cache");
+    assert.equal(again.result, EXPECTED("nl", text));
+  });
+
+  it("completes an English pivot when the second leg lazy-loads (pl→pt)", async () => {
+    lazyPairs.set("en-pt", 1);
+    await serviceLanguages(true);
+    const text = `Parafanghi regolabili ${runId}`;
+    const r = await translateOne(text, "pl", "pt");
+    assert.equal(r.status, "ok");
+    assert.equal(r.route, "pivot");
+    assert.equal(r.result, EXPECTED("en", EXPECTED("pl", text)));
+    // per-leg diagnostics are recorded for pivot routes
+    assert.deepEqual(r.legs, ["ok", "ok"]);
+  });
+
+  it("a lazy-loading first leg that exceeds the deadline keeps the original (render path)", async () => {
+    // 4 loading responses at the 50ms test poll exceeds the 120ms deadline deterministically
+    lazyPairs.set("sv-en", 4);
+    await serviceLanguages(true);
+    const text = `Skruvdragare sladdlös ${runId}`;
+    const r = await translateOne(text, "sv", "en", { deadlineMs: 120 });
+    assert.equal(r.result, null);
+    assert.equal(r.status, "timeout");
+    lazyPairs.delete("sv-en");
+  });
+
+  it("coalesces concurrent identical requests into one inference", async () => {
+    translateMode = "ok";
+    await serviceLanguages(true);
+    const text = `Cycloonfilter universeel ${runId}`;
+    translateCalls = [];
+    const [a, b] = await Promise.all([translateOne(text, "nl", "en"), translateOne(text, "nl", "en")]);
+    assert.equal(a.status, "ok");
+    assert.equal(b.result, EXPECTED("nl", text));
+    const callsForText = translateCalls.filter((c) => c.text === text).length;
+    assert.equal(callsForText, 1);
   });
 });
 
