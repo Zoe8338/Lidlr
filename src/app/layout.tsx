@@ -4,6 +4,7 @@ import { currentUser } from "@/lib/auth";
 import { isAdminEmail } from "@/lib/admin";
 import { logout } from "@/app/actions";
 import { ThemeToggle } from "@/components/ThemeToggle";
+import { SiteNav } from "@/components/SiteNav";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -59,13 +60,21 @@ export default async function RootLayout({ children }: { children: React.ReactNo
             <Link href="/" className="logo">
               LIDLR
             </Link>
-            <nav className="main">
-              <Link href="/products">Products</Link>
-              <Link href="/deals">Deals</Link>
-              <Link href="/new">New items</Link>
-              <Link href="/archive">Archive</Link>
-              <Link href="/alerts">Tracking</Link>
-            </nav>
+            <SiteNav />
+            <form className="header-search" action="/products" role="search">
+              <input
+                type="search"
+                name="q"
+                placeholder="Search products, brands, ERP…"
+                aria-label="Search products"
+                maxLength={120}
+              />
+              <button type="submit" aria-label="Search">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+                  <path d="M11.7 10.3a6 6 0 1 0-1.4 1.4l3.5 3.5 1.4-1.4zM6.5 10.5a4 4 0 1 1 0-8 4 4 0 0 1 0 8" />
+                </svg>
+              </button>
+            </form>
             <div className="spacer" />
             <ThemeToggle />
             {user ? (

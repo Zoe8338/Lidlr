@@ -56,8 +56,35 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
     take: 500,
   });
 
+  // EUR-normalised price for a listing: prefer the crawl-time normalised copy,
+  // fall back to live conversion with current rates.
+  const eurOf = (l: (typeof product.listings)[number]): number | null => {
+    if (l.currentPrice == null) return null;
+    if (l.currentPriceEur != null) return l.currentPriceEur;
+    if (l.currency && fx) return convert(l.currentPrice, l.currency, "EUR", fx);
+    return l.currentPrice;
+  };
+
+  const fx = await getFxRates();
+
   const priced = product.listings.filter((l) => l.currentPrice != null);
-  const best = priced.sort((a, b) => a.currentPrice! - b.currentPrice!)[0];
+  // Cross-currency comparison must happen in EUR, never on raw local amounts.
+  const bestEntry = priced
+    .map((l) => ({ l, eur: eurOf(l) }))
+    .sort((a, b) => (a.eur ?? Infinity) - (b.eur ?? Infinity))[0];
+  const best = bestEntry?.l ?? null;
+  const bestEur = bestEntry?.eur ?? null;
+  const bestWasEur =
+    best && best.oldPrice != null
+      ? best.oldPriceEur ??
+        (best.currency && fx ? convert(best.oldPrice, best.currency, "EUR", fx) : best.oldPrice)
+      : null;
+  const bestDisc =
+    bestEur != null && bestWasEur != null && bestWasEur > bestEur
+      ? Math.round((1 - bestEur / bestWasEur) * 100)
+      : null;
+  const onlineOkCount = product.listings.filter((l) => l.stockOk).length;
+  const promoCount = product.listings.filter((l) => (l.promo ?? "").trim() !== "").length;
   const tracked = user
     ? await prisma.tracking.findUnique({
         where: { userId_erpNumber: { userId: user.id, erpNumber: erp } },
@@ -85,6 +112,19 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
     where: { erpNumber: erp },
     orderBy: { id: "asc" },
   });
+  // Group manuals by language so the download list reads like a document library.
+  const manualGroups = new Map<string, typeof manuals>();
+  for (const m of manuals) {
+    const lang = (m.language ?? "").trim() || "Other";
+    const list = manualGroups.get(lang) ?? [];
+    list.push(m);
+    manualGroups.set(lang, list);
+  }
+  const manualLangs = [...manualGroups.keys()].sort((a, b) => {
+    if (a === "Other") return 1;
+    if (b === "Other") return -1;
+    return a.localeCompare(b);
+  });
   // Preserved copies of the original Lidl page, newest first, grouped per
   // country for the "Archived version" actions in the store-page column.
   const archives = await prisma.pageArchive.findMany({
@@ -105,7 +145,6 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
     });
     archivesByCountry.set(a.countryCode, list);
   }
-  const fx = await getFxRates();
   let specs: [string, string][] = [];
   try {
     const raw = product.specsEn ?? product.specs;
@@ -114,44 +153,64 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
   } catch {}
 
   return (
-    <div style={{ padding: "24px 0" }}>
+    <div style={{ padding: "8px 0 24px" }}>
       <div className="page-back">
         <BackButton fallback="/products" label="Back to products" />
       </div>
-      <div style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
+
+      <div className="pd-top">
         <Gallery images={galleryImages} title={product.title} />
-        <div style={{ flex: 1, minWidth: 280 }}>
-          <h1 style={{ margin: "0 0 6px", fontSize: 24 }}>{product.titleEn || product.title}</h1>
-          {product.titleEn && product.titleEn !== product.title ? (
-            <p style={{ color: "var(--accent)", marginTop: 0, fontWeight: 600 }}>{product.titleEn}</p>
-          ) : null}
-          <p style={{ color: "var(--muted)", marginTop: 0 }}>
-            {product.brandName} · ERP {product.erpNumber} · first seen {fmtDate(product.firstSeen)}
-          </p>
-          {soldIn.length ? (
-            <p style={{ color: "var(--muted)", marginTop: 0, fontSize: 13 }}>
-              Sold in (per ParkPrice):{" "}
-              {soldIn.map((cc) => (
-                <span key={cc} style={{ marginRight: 6 }}>{countryFlag(cc)} {cc}</span>
-              ))}
+        <div className="pd-info">
+          <div>
+            {product.brandName ? <p className="pd-brand">{product.brandName}</p> : null}
+            <h1 className="pd-title">
+              {product.titleEn || product.title}
+              {product.titleEn && product.titleEn !== product.title ? (
+                <span className="orig">{product.title}</span>
+              ) : null}
+            </h1>
+            <p className="pd-meta">
+              ERP {product.erpNumber} · First seen {fmtDate(product.firstSeen)}
+              {soldIn.length ? ` · Sold in ${soldIn.length} countr${soldIn.length === 1 ? "y" : "ies"}` : ""}
             </p>
+            {soldIn.length ? (
+              <p className="pd-meta">
+                {soldIn.map((cc) => (
+                  <span key={cc} style={{ marginRight: 6 }}>{countryFlag(cc)} {cc}</span>
+                ))}
+              </p>
+            ) : null}
+          </div>
+
+          {bestEur != null ? (
+            <div className="pd-pricebox">
+              <span className="cur">{fmtEur(bestEur)}</span>
+              {bestWasEur != null && bestWasEur > bestEur ? <span className="was">{fmtEur(bestWasEur)}</span> : null}
+              {bestDisc ? <span className="disc">−{bestDisc}%</span> : null}
+              <span className="where">
+                Best price across {priced.length} countr{priced.length === 1 ? "y" : "ies"} ·{" "}
+                <strong>
+                  {countryFlag(best!.countryCode)} {countryNames.get(best!.countryCode) ?? best!.countryCode}
+                </strong>
+              </span>
+            </div>
           ) : null}
-          {best && best.currentPrice != null ? (
-            <p className="best-strip">
-              {(() => {
-                if (best.currentPrice == null) return null;
-                const eur = best.currency && fx ? convert(best.currentPrice, best.currency, "EUR", fx) : best.currentPrice;
-                const was = best.oldPrice != null && best.currency && fx ? convert(best.oldPrice, best.currency, "EUR", fx) : best.oldPrice;
-                return (
-                  <>
-                    <strong>{eur != null ? fmtEur(eur) : "—"}</strong> best price across {priced.length} countr{priced.length === 1 ? "y" : "ies"} ({countryFlag(best.countryCode)} {best.countryCode})
-                    {was != null && was > (eur ?? 0) ? <span style={{ color: "var(--red)" }}> · down from {fmtEur(was)}</span> : null}
-                  </>
-                );
-              })()}
-            </p>
+
+          {product.listings.length ? (
+            <div className="pd-stock">
+              {onlineOkCount > 0 ? (
+                <span className="badge ok">Online in {onlineOkCount} countr{onlineOkCount === 1 ? "y" : "ies"}</span>
+              ) : (
+                <span className="badge out">Out of stock online</span>
+              )}
+              {promoCount > 0 ? <span className="badge deal">Promotion in {promoCount}</span> : null}
+              {soldIn.length > product.listings.length ? (
+                <span className="badge">Listed in {soldIn.length} countries</span>
+              ) : null}
+            </div>
           ) : null}
-          <div style={{ margin: "10px 0", display: "flex", gap: 10, flexWrap: "wrap" }}>
+
+          <div className="pd-actions">
             <TrackDialog
               erp={erp}
               productTitle={product.title}
@@ -179,9 +238,9 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
       </div>
 
       {(product.descriptionEn || product.description || specs.length) ? (
-        <div className="details-block">
-          <h2 className="section">Description</h2>
-          <div style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
+        <section className="pd-section details-block">
+          <h2 className="section">Description &amp; specifications</h2>
+          <div className="pd-cols">
             {product.descriptionEn || product.description ? (
               <div style={{ flex: 2, minWidth: 260 }}>
                 {/* English-only: the original-language text is shown only as a
@@ -209,133 +268,136 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
               </table>
             ) : null}
           </div>
-        </div>
+        </section>
       ) : null}
 
-      <h2 className="section">Prices by country</h2>
-      <div className="table-scroll">
-        <table className="prices">
-          <thead>
-            <tr>
-              <th>Country</th>
-              <th>Price (EUR)</th>
-              <th>Local price</th>
-              <th>Was (EUR)</th>
-              <th>Stock</th>
-              <th>Promo</th>
-              <th>Updated</th>
-              <th>Store page</th>
-            </tr>
-          </thead>
-          <tbody>
-            {product.listings.length === 0 ? (
+      <section className="pd-section">
+        <h2 className="section">Prices by country</h2>
+        <div className="table-scroll">
+          <table className="prices">
+            <thead>
               <tr>
-                <td colSpan={8} className="empty">
-                  No price information for this product yet — please check back later, or try another product.
-                </td>
+                <th>Country</th>
+                <th>Price (EUR)</th>
+                <th>Local price</th>
+                <th>Was (EUR)</th>
+                <th>Stock</th>
+                <th>Promo</th>
+                <th>Updated</th>
+                <th>Store page</th>
               </tr>
-            ) : (
-              product.listings.map((l) => (
-                <tr key={l.id} className={best && l.id === best.id ? "best" : ""}>
-                  <td>{countryFlag(l.countryCode)} {l.country?.name ?? l.countryCode}</td>
-                  <td className="cell-eur">
-                    {l.currentPrice != null && l.currency && fx
-                      ? (() => {
-                          const eur = convert(l.currentPrice, l.currency, "EUR", fx);
-                          return eur != null ? fmtEur(eur) : "—";
-                        })()
-                      : "—"}
-                  </td>
-                  <td className="cell-local">
-                    {l.currentPrice != null && l.currency && l.currency !== "EUR" ? (
-                      fmtLocal(l.currentPrice, l.currency)
-                    ) : (
-                      <span style={{ color: "var(--muted)" }}>same as EUR</span>
-                    )}
-                  </td>
-                  <td>
-                    {l.oldPrice != null && l.currency && fx
-                      ? (() => {
-                          const eur = convert(l.oldPrice, l.currency, "EUR", fx);
-                          return eur != null ? fmtEur(eur) : l.oldPrice.toFixed(2);
-                        })()
-                      : ""}
-                  </td>
-                  {/* English text when translated, local-language fallback otherwise */}
-                  <td>{l.stockOk ? (l.stockTextEn ?? l.stockText ?? "Available online") : (l.stockTextEn ?? l.stockText) || "Out of stock online"}</td>
-                  <td>{l.promoEn ?? (l.promo || "")}</td>
-                  <td>{l.priceUpdatedAt ? fmtDate(l.priceUpdatedAt) : ""}</td>
-                  <td className="cell-store">
-                    {l.url ? (
-                      <a
-                        href={l.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        title="Official Lidl page — opens in a new tab"
-                      >
-                        {countryFlag(l.countryCode)} Official page ↗
-                      </a>
-                    ) : null}
-                    {archivesByCountry.get(l.countryCode)?.length ? (
-                      <ArchiveLink
-                        productTitle={product.titleEn || product.title}
-                        snapshots={archivesByCountry.get(l.countryCode)!}
-                        latestLabel={archivesByCountry.get(l.countryCode)![0].label}
-                        interactive={process.env.ARCHIVE_INTERACTIVE === "1"}
-                      />
-                    ) : null}
+            </thead>
+            <tbody>
+              {product.listings.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="empty">
+                    No price information for this product yet — please check back later, or try another product.
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-      <p style={{ color: "var(--muted)", fontSize: 12, marginTop: 8 }}>
-        Lidlr checks Lidl’s online shops. Availability may be delayed and does not confirm stock on a local store
-        shelf.
-        {archives.length
-          ? " “Archived version” opens a preserved copy of the page captured by Lidlr, shown in a pop-up — useful when Lidl has since removed or changed the original."
-          : " No archived copy of this store page exists yet — the archive link appears here once one has been captured."}
-      </p>
+              ) : (
+                product.listings.map((l) => {
+                  const eur = eurOf(l);
+                  const wasEur =
+                    l.oldPrice != null
+                      ? l.oldPriceEur ??
+                        (l.currency && fx ? convert(l.oldPrice, l.currency, "EUR", fx) : l.oldPrice)
+                      : null;
+                  return (
+                    <tr key={l.id} className={best && l.id === best.id ? "best" : ""}>
+                      <td>{countryFlag(l.countryCode)} {l.country?.name ?? l.countryCode}</td>
+                      <td className="cell-eur">{eur != null ? fmtEur(eur) : "—"}</td>
+                      <td className="cell-local">
+                        {l.currentPrice != null && l.currency && l.currency !== "EUR" ? (
+                          fmtLocal(l.currentPrice, l.currency)
+                        ) : (
+                          <span style={{ color: "var(--muted)" }}>same as EUR</span>
+                        )}
+                      </td>
+                      <td>{wasEur != null ? fmtEur(wasEur) : ""}</td>
+                      {/* English text when translated, local-language fallback otherwise */}
+                      <td className={l.stockOk ? "stock-ok" : "stock-out"}>
+                        {l.stockOk ? (l.stockTextEn ?? l.stockText ?? "Available online") : (l.stockTextEn ?? l.stockText) || "Out of stock online"}
+                      </td>
+                      <td>{l.promoEn ?? (l.promo || "")}</td>
+                      <td>{l.priceUpdatedAt ? fmtDate(l.priceUpdatedAt) : ""}</td>
+                      <td className="cell-store">
+                        {l.url ? (
+                          <a
+                            href={l.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            title="Official Lidl page — opens in a new tab"
+                          >
+                            {countryFlag(l.countryCode)} Official page ↗
+                          </a>
+                        ) : null}
+                        {archivesByCountry.get(l.countryCode)?.length ? (
+                          <ArchiveLink
+                            productTitle={product.titleEn || product.title}
+                            snapshots={archivesByCountry.get(l.countryCode)!}
+                            latestLabel={archivesByCountry.get(l.countryCode)![0].label}
+                            interactive={process.env.ARCHIVE_INTERACTIVE === "1"}
+                          />
+                        ) : null}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+        <p style={{ color: "var(--muted)", fontSize: 12, marginTop: 8 }}>
+          Lidlr checks Lidl’s online shops. Availability may be delayed and does not confirm stock on a local store
+          shelf.
+          {archives.length
+            ? " “Archived version” opens a preserved copy of the page captured by Lidlr, shown in a pop-up — useful when Lidl has since removed or changed the original."
+            : " No archived copy of this store page exists yet — the archive link appears here once one has been captured."}
+        </p>
+      </section>
 
-      <h2 className="section">Price history by country</h2>
-      <PriceChart series={chartSeries} fx={fx} />
+      <section className="pd-section">
+        <h2 className="section">Price history by country</h2>
+        <PriceChart series={chartSeries} fx={fx} />
+      </section>
 
       {manuals.length ? (
-        <>
+        <section className="pd-section">
           <h2 className="section">Manuals &amp; downloads</h2>
-          <div className="table-scroll">
-            <table className="prices manuals">
-            <tbody>
-              {manuals.map((m) => (
-                <tr key={m.id}>
-                  <td>
-                    {m.title}
-                    {m.language ? <span className="badge" style={{ marginLeft: 8 }}>{m.language}</span> : null}
-                  </td>
-                  <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
-                    {m.stored ? (
-                      <a
-                        href={`/view/pdf?url=${encodeURIComponent(`/api/manuals/${m.id}`)}&title=${encodeURIComponent(`${m.title}${m.language ? ` (${m.language})` : ""}`)}`}
-                      >
-                        View archived manual (PDF)
+          {manualLangs.map((lang) => (
+            <div className="manual-group" key={lang}>
+              <h3>{lang === "Other" ? "Other languages" : lang}</h3>
+              <div className="manual-list">
+                {manualGroups.get(lang)!.map((m) => (
+                  <div className="manual-row" key={m.id}>
+                    <div className="title">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true" style={{ flex: "none", color: "var(--muted)" }}>
+                        <path d="M6 2h9l4 4v16H6z" /><path d="M14 2v5h5" />
+                      </svg>
+                      <span title={m.title}>{m.title}</span>
+                      {m.stored ? <span className="badge ok">Archived</span> : null}
+                    </div>
+                    <div className="actions">
+                      {m.stored ? (
+                        <a
+                          href={`/view/pdf?url=${encodeURIComponent(`/api/manuals/${m.id}`)}&title=${encodeURIComponent(`${m.title}${m.language ? ` (${m.language})` : ""}`)}`}
+                        >
+                          View PDF
+                        </a>
+                      ) : null}
+                      <a href={m.url} target="_blank" rel="noreferrer">
+                        Official ↗
                       </a>
-                    ) : null}
-                    {" "}
-                    <a href={m.url} target="_blank" rel="noreferrer">
-                      Official ↗
-                    </a>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-            </table>
-          </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
           <p style={{ color: "var(--muted)", fontSize: 12 }}>
             The archived copy is stored on this server and stays available even if Lidl removes the original.
           </p>
-        </>
+        </section>
       ) : null}
     </div>
   );

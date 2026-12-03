@@ -21,60 +21,93 @@ export type CardListing = {
   oldPrice?: number | null;
   oldPriceEur?: number | null;
   currency?: string | null;
+  online?: boolean | null;
   stockOk: boolean;
   promo?: string | null;
   promoEn?: string | null;
 };
 
-export async function ProductCard({ product, listing }: { product: CardProduct; listing?: CardListing }) {
+async function eurValues(listing?: CardListing): Promise<{ eur: number | null; eurWas: number | null; local: number | null }> {
   const local = listing?.currentPrice ?? null;
+  if (local == null) return { eur: null, eurWas: null, local };
   const eur =
     listing?.currentPriceEur != null
       ? listing.currentPriceEur
-      : listing?.currentPrice != null && listing.currency && listing.currency !== "EUR"
-        ? convert(listing.currentPrice, listing.currency, "EUR", (await getFxRates()) as FxRates)
-        : listing?.currentPrice ?? null;
+      : listing?.currency && listing.currency !== "EUR"
+        ? convert(local, listing.currency, "EUR", (await getFxRates()) as FxRates)
+        : local;
+  const wasLocal = listing?.oldPrice ?? null;
   const eurWas =
-    listing?.oldPriceEur != null
-      ? listing.oldPriceEur
-      : listing?.oldPrice != null && listing.currency && listing.currency !== "EUR"
-        ? convert(listing.oldPrice, listing.currency, "EUR", (await getFxRates()) as FxRates)
-        : null;
+    wasLocal == null
+      ? null
+      : listing?.oldPriceEur != null
+        ? listing.oldPriceEur
+        : listing?.currency && listing.currency !== "EUR"
+          ? convert(wasLocal, listing.currency, "EUR", (await getFxRates()) as FxRates)
+          : wasLocal;
+  return { eur, eurWas, local };
+}
 
+const PLACEHOLDER = (
+  <span className="pcard-placeholder" aria-hidden>
+    <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <circle cx="9" cy="9.5" r="1.6" />
+      <path d="m5 18 4.5-5 3 3.4L15.5 13l3.5 5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+    no image
+  </span>
+);
+
+export async function ProductCard({ product, listing }: { product: CardProduct; listing?: CardListing }) {
+  const { eur, eurWas, local } = await eurValues(listing);
   const img = product.imageSrcs?.[0] ?? product.imageUrl ?? null;
+  const discount =
+    eur != null && eurWas != null && eurWas > eur && eurWas > 0 ? Math.round(((eurWas - eur) / eurWas) * 100) : null;
+  const promoText = listing?.promoEn ?? listing?.promo ?? null;
+  const titleEn = product.titleEn && product.titleEn !== product.title ? product.titleEn : null;
+
   return (
-    <Link href={`/products/${product.erpNumber}`} className="card">
-      {img ? <img src={img} alt={product.titleEn ?? product.title} loading="lazy" /> : null}
-      <div className="title">
-        {product.titleEn && product.titleEn !== product.title ? (
-          <span className="title-en">{product.titleEn}</span>
-        ) : (
-          product.title
-        )}
-        {product.titleEn && product.titleEn !== product.title ? (
-          <span className="title-orig">{product.title}</span>
-        ) : null}
-      </div>
-      {listing && local != null ? (
-        <div className="price-line">
-          <span className="price">{eur != null ? fmtEur(eur) : `${local.toFixed(2)} ${listing.currency ?? ""}`}</span>
-          {eurWas ? <span className="old">{fmtEur(eurWas)}</span> : listing.oldPrice ? <span className="old">{listing.oldPrice.toFixed(2)}</span> : null}
-        </div>
-      ) : listing ? (
-        <div className="meta">price n/a</div>
-      ) : null}
-      {listing && listing.currency && listing.currency !== "EUR" && local != null ? (
-        <div className="meta local-price">
-          in {countryFlag(listing.countryCode)} {listing.countryCode}: {fmtLocal(local, listing.currency)}
-          {listing.oldPrice ? ` · was ${listing.oldPrice.toFixed(2)}` : ""}
-        </div>
-      ) : null}
-      <div className="meta">
-        <span className={`badge ${listing && !listing.stockOk ? "out" : listing?.promo ? "deal" : ""}`}>
-          {listing ? (listing.stockOk ? `${countryFlag(listing.countryCode)} ${listing.countryCode}` : "out of stock") : product.brandName || ""}
+    <Link href={`/products/${product.erpNumber}`} className="card product-card">
+      {discount != null ? <span className="pcard-disc">-{discount}%</span> : null}
+      <span className="pcard-img">{img ? <img src={img} alt={titleEn ?? product.title} loading="lazy" /> : PLACEHOLDER}</span>
+      <span className="pcard-body">
+        {product.brandName ? <span className="pcard-brand">{product.brandName}</span> : null}
+        <span className="pcard-title">
+          {titleEn ?? product.title}
+          {titleEn ? <span className="pcard-orig">{product.title}</span> : null}
         </span>
-        {listing?.promo ? <span className="meta"> {listing.promoEn ?? listing.promo}</span> : null}
-      </div>
+        <span className="pcard-code">ERP {product.erpNumber}</span>
+        <span className="pcard-pricing">
+          {listing && local != null ? (
+            <span className="pcard-price-row">
+              <span className="pcard-price">{eur != null ? fmtEur(eur) : `${local.toFixed(2)} ${listing.currency ?? ""}`}</span>
+              {eurWas != null && eurWas > (eur ?? 0) ? <span className="pcard-old">{fmtEur(eurWas)}</span> : null}
+            </span>
+          ) : listing ? (
+            <span className="pcard-price-row">
+              <span className="pcard-price" style={{ fontSize: "var(--fs-md)", color: "var(--muted)" }}>
+                price n/a
+              </span>
+            </span>
+          ) : null}
+          {listing && listing.currency && listing.currency !== "EUR" && local != null ? (
+            <span className="pcard-local">
+              {fmtLocal(local, listing.currency)} · {countryFlag(listing.countryCode)} {listing.countryCode}
+            </span>
+          ) : null}
+        </span>
+        <span className="pcard-foot">
+          {listing ? (
+            <span className={`badge ${!listing.stockOk ? "out" : listing.online === false ? "" : "ok"}`}>
+              {listing.stockOk
+                ? `${countryFlag(listing.countryCode)} ${listing.countryCode}${listing.online ? " · online" : ""}`
+                : `out of stock · ${countryFlag(listing.countryCode)} ${listing.countryCode}`}
+            </span>
+          ) : null}
+          {promoText ? <span className="pcard-promo">{promoText}</span> : null}
+        </span>
+      </span>
     </Link>
   );
 }

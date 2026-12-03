@@ -4,34 +4,35 @@ import { useState } from "react";
 
 export function Gallery({ images, title }: { images: string[]; title: string }) {
   const [active, setActive] = useState(0);
+  if (!images.length) {
+    return (
+      <div className="pd-gallery">
+        <div className="pd-gallery-main pd-gallery-empty" role="img" aria-label={title}>
+          <svg viewBox="0 0 24 24" width="56" height="56" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <circle cx="9" cy="10" r="1.6" />
+            <path d="M4 17l5-4 4 3 3-2 4 3" />
+          </svg>
+        </div>
+      </div>
+    );
+  }
   const main = images[active] ?? images[0];
   return (
-    <div style={{ width: 280 }}>
-      <img
-        src={main}
-        alt={title}
-        style={{ width: 280, height: 280, objectFit: "contain", background: "#fff", borderRadius: 12, border: "1px solid var(--border)" }}
-      />
+    <div className="pd-gallery">
+      <img className="pd-gallery-main" src={main} alt={title} />
       {images.length > 1 ? (
-        <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+        <div className="pd-thumbs">
           {images.map((src, i) => (
             <button
               key={src}
               type="button"
               onClick={() => setActive(i)}
-              style={{
-                padding: 0,
-                cursor: "pointer",
-                border: i === active ? "2px solid var(--accent)" : "1px solid var(--border)",
-                borderRadius: 8,
-                background: "#fff",
-                width: 56,
-                height: 56,
-                overflow: "hidden",
-              }}
-              aria-label={`Image ${i + 1}`}
+              className={i === active ? "active" : ""}
+              aria-label={`Show image ${i + 1} of ${images.length}`}
+              aria-pressed={i === active}
             >
-              <img src={src} alt="" style={{ width: "100%", height: "100%", objectFit: "contain" }} />
+              <img src={src} alt="" loading="lazy" />
             </button>
           ))}
         </div>

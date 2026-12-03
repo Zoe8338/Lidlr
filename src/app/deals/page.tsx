@@ -61,6 +61,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
     url: string | null;
     countryCode: string;
     price: number | null;
+    currency?: string | null;
     local: string | null;
     eurWas: number | null;
     discount: number | null;
@@ -93,6 +94,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
           url: o.url ?? (lf.viewUrl ?? null),
           countryCode: lf.countryCode,
           price: eur,
+          currency: o.currency,
           local: o.price != null && o.currency && o.currency !== "EUR" ? fmtLocal(o.price, o.currency) : null,
           eurWas: null,
           discount: null,
@@ -144,6 +146,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
           url: l.url,
           countryCode: l.countryCode,
           price: eur,
+          currency: l.currency,
           local: l.currency && l.currency !== "EUR" ? fmtLocal(l.currentPrice!, l.currency) : null,
           eurWas: eurWas ?? null,
           discount: eur != null && eurWas != null && eurWas > 0 ? Math.round(((eurWas - eur) / eurWas) * 100) : null,
@@ -208,6 +211,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
             url: o.url ?? (lf.viewUrl ?? null),
             countryCode: lf.countryCode,
             price: eur,
+            currency: o.currency,
             local: o.price != null && o.currency && o.currency !== "EUR" ? fmtLocal(o.price, o.currency) : null,
             eurWas: null,
             discount: null,
@@ -242,6 +246,32 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
   const total = sorted.length;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const pageRows = sorted.slice((page - 1) * pageSize, page * pageSize);
+
+  // Historical price context (lowest/average recorded) for the deals on this
+  // page only — a bounded snapshot aggregate, so it stays cheap. Shown only
+  // when there are at least 3 recorded prices; never invented.
+  const pageErps = [...new Set(pageRows.map((d) => d.erpNumber).filter(Boolean))] as string[];
+  const histRows = pageErps.length
+    ? await prisma.snapshot.groupBy({
+        by: ["erpNumber", "countryCode"],
+        _min: { price: true },
+        _avg: { price: true },
+        _count: { price: true },
+        where: { erpNumber: { in: pageErps }, price: { not: null } },
+      })
+    : [];
+  const currencyByPair = new Map(
+    pageRows.filter((d) => d.erpNumber).map((d) => [`${d.erpNumber}:${d.countryCode}`, d.currency ?? "EUR"]),
+  );
+  const histByPair = new Map<string, { low: number; avg: number }>();
+  for (const g of histRows) {
+    if (g._count.price < 3 || g._min.price == null || g._avg.price == null) continue;
+    const cur = currencyByPair.get(`${g.erpNumber}:${g.countryCode}`) ?? "EUR";
+    const low = cur === "EUR" ? g._min.price : fx ? convert(g._min.price, cur, "EUR", fx) : null;
+    const avg = cur === "EUR" ? g._avg.price : fx ? convert(g._avg.price, cur, "EUR", fx) : null;
+    if (low == null || avg == null) continue;
+    histByPair.set(`${g.erpNumber}:${g.countryCode}`, { low, avg });
+  }
 
   const activeFilters = (q ? 1 : 0) + brands.length + (country ? 1 : 0) + (price ? 1 : 0) + (week !== "next" && offer !== "unknown" ? 1 : 0) + (week !== "next" && online !== "unknown" ? 1 : 0);
 
@@ -374,9 +404,8 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
       ) : week !== "next" && view === "cards" ? (
         <div className="grid">
           {pageRows.map((d) => (
-            <div key={`${d.countryCode}-${d.erpNumber}`}>
-              {d.discount ? <span className="discount-badge">-{d.discount}%</span> : null}
-              <ProductCard
+            <ProductCard
+              key={`${d.countryCode}-${d.erpNumber}`}
                 product={{ erpNumber: d.erpNumber!, title: d.title, imageUrl: d.imageUrl, brandName: d.brand, imageSrcs: d.imageSrcs }}
                 listing={{
                   countryCode: d.countryCode,
@@ -386,7 +415,6 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
                   promo: d.promo,
                 }}
               />
-            </div>
           ))}
         </div>
       ) : (
@@ -400,6 +428,7 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
                 <th>Brand</th>
                 <th>Price (EUR)</th>
                 <th>Local</th>
+                <th>History (EUR)</th>
                 {week === "next" ? <th>Valid</th> : null}
                 {week === "next" ? null : <th>Was (EUR)</th>}
                 <th>Country</th>
@@ -422,6 +451,12 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
                   <td>{d.brand}</td>
                   <td className="cell-eur">{d.price != null ? fmtEur(d.price) : "—"}</td>
                   <td className="cell-local">{d.local ?? ""}</td>
+                  <td className="cell-local">
+                    {(() => {
+                      const h = d.erpNumber ? histByPair.get(`${d.erpNumber}:${d.countryCode}`) : undefined;
+                      return h ? `low ${fmtEur(h.low)} · avg ${fmtEur(h.avg)}` : "";
+                    })()}
+                  </td>
                   {week === "next" ? <td>{d.valid ?? ""}</td> : null}
                   {week === "next" ? null : (
                     <td style={{ color: "var(--muted)", textDecoration: "line-through" }}>

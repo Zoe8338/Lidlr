@@ -160,7 +160,11 @@ export default async function CountryArchivePage({
               <div className="grid">
                 {selected.leaflets.map((lf) => (
                   <div key={lf.id} className="card">
-                    {lf.coverUrl ? <img src={lf.coverUrl} alt={lf.name} loading="lazy" /> : null}
+                    {lf.coverUrl ? (
+                      <img src={lf.coverUrl} alt={lf.name} loading="lazy" className="leaflet-cover" />
+                    ) : (
+                      <div className="leaflet-cover-empty" aria-hidden>no cover</div>
+                    )}
                     <div className="title">{lf.name}</div>
                     <div className="meta">
                       {fmtRange(lf.validFrom, lf.validUntil, lf.title)}

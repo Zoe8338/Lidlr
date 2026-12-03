@@ -6,6 +6,7 @@ import { ProductCard } from "@/components/ProductCard";
 import { DeleteAccountButton } from "@/components/DeleteAccountButton";
 import { BackButton } from "@/components/BackButton";
 import { fmtDate, fmtDateTime } from "@/lib/format";
+import { convert, fmtEur, getFxRates } from "@/lib/fx";
 import { EMAIL_LANGS } from "@/lib/email/i18n";
 
 export const dynamic = "force-dynamic";
@@ -43,22 +44,47 @@ export default async function TrackingPage() {
   });
 
   const whatsappReady = !!user.whatsappPhone && !!user.whatsappKey;
+  const fx = await getFxRates();
 
+  // "Lowest seen" must compare EUR-normalised values: snapshots store raw
+  // local-currency prices, so the plain minimum across countries is meaningless
+  // when a product is tracked in e.g. both Poland and France.
   const lows = tracked.length
     ? await prisma.snapshot.groupBy({
-        by: ["erpNumber"],
+        by: ["erpNumber", "countryCode"],
         _min: { price: true },
         where: { erpNumber: { in: tracked.map((t) => t.erpNumber) }, price: { not: null } },
       })
     : [];
-  const lowByErp = new Map(lows.map((g) => [g.erpNumber, g._min.price]));
+  const currencyByPair = new Map<string, string | null>();
+  for (const t of tracked) {
+    for (const l of t.product.listings) currencyByPair.set(`${l.erpNumber}:${l.countryCode}`, l.currency);
+  }
+  const lowByErp = new Map<string, number>();
+  for (const g of lows) {
+    if (g._min.price == null) continue;
+    const cur = currencyByPair.get(`${g.erpNumber}:${g.countryCode}`) ?? "EUR";
+    const eur = cur === "EUR" ? g._min.price : fx ? convert(g._min.price, cur, "EUR", fx) : null;
+    if (eur == null) continue;
+    const prev = lowByErp.get(g.erpNumber);
+    if (prev == null || eur < prev) lowByErp.set(g.erpNumber, eur);
+  }
+  // "Best now" likewise: compare currentPriceEur (crawl-time normalised) with a
+  // live-conversion fallback, never the raw local amounts.
   const bestByErp = new Map<string, { price: number; cc: string }>();
   for (const t of tracked) {
     const best = t.product.listings
       .filter((l) => l.currentPrice != null)
-      .sort((a, b) => a.currentPrice! - b.currentPrice!)[0];
-    if (best) bestByErp.set(t.erpNumber, { price: best.currentPrice!, cc: best.countryCode });
+      .map((l) => ({
+        l,
+        eur:
+          l.currentPriceEur ??
+          (l.currency && fx ? convert(l.currentPrice!, l.currency, "EUR", fx) : l.currentPrice),
+      }))
+      .sort((a, b) => (a.eur ?? Infinity) - (b.eur ?? Infinity))[0];
+    if (best?.eur != null) bestByErp.set(t.erpNumber, { price: best.eur, cc: best.l.countryCode });
   }
+  const sentCount = notifications.filter((n) => n.emailed || n.whatsapp).length;
 
   return (
     <div>
@@ -66,6 +92,20 @@ export default async function TrackingPage() {
         <BackButton fallback="/" label="Back" />
       </div>
       <h1 style={{ margin: "24px 0 4px" }}>My tracking</h1>
+      <div className="statrow">
+        <div className="stat">
+          <span className="num">{tracked.length}</span>
+          <span className="lbl">products tracked</span>
+        </div>
+        <div className="stat">
+          <span className="num">{notifications.length}</span>
+          <span className="lbl">notifications (latest 60)</span>
+        </div>
+        <div className="stat">
+          <span className="num">{sentCount}</span>
+          <span className="lbl">delivered</span>
+        </div>
+      </div>
       <p className="notice">
         You&apos;ll be notified whenever a tracked product{" "}
         <strong>drops in price</strong>, <strong>becomes available online again</strong>, or <strong>goes on
@@ -97,9 +137,9 @@ export default async function TrackingPage() {
                 <div className="track-info">
                   Tracked since {fmtDate(t.createdAt)}
                   {bestByErp.get(t.erpNumber)
-                    ? ` · best now ${bestByErp.get(t.erpNumber)!.price.toFixed(2)} (${bestByErp.get(t.erpNumber)!.cc})`
+                    ? ` · best now ${fmtEur(bestByErp.get(t.erpNumber)!.price)} (${bestByErp.get(t.erpNumber)!.cc})`
                     : ""}
-                  {lowByErp.get(t.erpNumber) != null ? ` · lowest seen ${lowByErp.get(t.erpNumber)!.toFixed(2)}` : ""}
+                  {lowByErp.get(t.erpNumber) != null ? ` · lowest seen ${fmtEur(lowByErp.get(t.erpNumber)!)}` : ""}
                   {t.maxPrice != null ? ` · target ≤ ${t.maxPrice}` : ""}
                 </div>
                 <form action={saveTarget} className="target-form">
