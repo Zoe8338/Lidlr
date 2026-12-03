@@ -8,6 +8,7 @@ import { PageNumbers } from "@/components/Pager";
 import { parsePriceOp, one, many } from "@/lib/search";
 import { convert, fmtEur, fmtLocal, getFxRates } from "@/lib/fx";
 import { countryFlag, fmtDate } from "@/lib/format";
+import { displayLang, translateCardDisplay } from "@/lib/display";
 import { productImageSrcs } from "@/lib/images";
 
 export const dynamic = "force-dynamic";
@@ -247,6 +248,16 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const pageRows = sorted.slice((page - 1) * pageSize, page * pageSize);
 
+  // on-demand display translation for the offer titles on this page
+  const displayMap = await translateCardDisplay(
+    pageRows.map((d) => ({
+      erpNumber: d.erpNumber ?? `${d.countryCode}:${d.title}`,
+      title: d.title,
+      listing: { countryCode: d.countryCode, promo: d.promo },
+    })),
+    await displayLang(),
+  );
+
   // Historical price context (lowest/average recorded) for the deals on this
   // page only — a bounded snapshot aggregate, so it stays cheap. Shown only
   // when there are at least 3 recorded prices; never invented.
@@ -414,6 +425,8 @@ export default async function Deals({ searchParams }: { searchParams: Promise<Sp
                   stockOk: true,
                   promo: d.promo,
                 }}
+                titleDisplay={displayMap.get(d.erpNumber ?? `${d.countryCode}:${d.title}`)?.title}
+                promoDisplay={displayMap.get(d.erpNumber ?? `${d.countryCode}:${d.title}`)?.promo}
               />
           ))}
         </div>

@@ -4,9 +4,8 @@ import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/db";
 import { guardAdmin } from "@/lib/admin";
 import { recordAudit } from "@/lib/audit";
-import { startAdminJob } from "@/lib/jobs";
-import { translateMany, translationEnabled, invalidateTranslations } from "@/lib/translate";
-import { sourceHash } from "@/lib/langs";
+import { translateOne, invalidateTranslations } from "@/lib/translate";
+import { sourceHash, isUiLanguage } from "@/lib/langs";
 import { setFlash } from "./flash";
 
 function guard() {
@@ -63,120 +62,63 @@ export async function adminSaveProduct(formData: FormData) {
   revalidatePath(`/products/${erp}`);
 }
 
-// "Force re-translate now" runs as a durable background job: the server
-// action only validates and queues it. Unless the administrator ticks
-// "replace manual translations", manually edited English values are kept.
-export async function adminRetranslateProduct(formData: FormData) {
-  const admin = await guard();
+// Diagnostic only: runs a real on-demand translation of the product title
+// into the requested target language and reports the result. Never writes to
+// the product record — display translations happen at render time.
+export async function adminTestProductTranslation(formData: FormData) {
+  await guard();
   const erp = String(formData.get("erp") || "").trim();
   const p = await prisma.product.findUnique({ where: { erpNumber: erp } });
   if (!p) throw new Error("Unknown product");
-  if (!translationEnabled()) {
-    setFlash("Translation is disabled (set AUTO_TRANSLATE=1 and/or TRANSLATION_SERVICE_URL).", false);
+  const to = String(formData.get("to") || "en").trim();
+  if (!isUiLanguage(to)) {
+    setFlash("Unsupported target language.", false);
     revalidatePath("/admin");
     return;
   }
-  const replaceManual = formData.get("replaceManual") === "on";
-  const started = await startAdminJob({
-    name: `re-translate ${erp}`,
-    type: "retranslate-product",
-    scope: erp,
-    requestedBy: admin.email,
-    fn: async (job) => {
-      const prod = await prisma.product.findUnique({ where: { erpNumber: erp } });
-      if (!prod) return "product no longer exists";
-      const parts: string[] = [];
-      const sourceTexts: string[] = [];
-
-      const keepTitle = prod.titleEnOrigin === "manual" && !replaceManual;
-      const keepDesc = prod.descriptionEnOrigin === "manual" && !replaceManual;
-      const keepSpecs = prod.specsEnOrigin === "manual" && !replaceManual;
-      if (keepTitle) parts.push("title kept (manual edit)");
-      if (keepDesc) parts.push("description kept (manual edit)");
-      if (keepSpecs) parts.push("specs kept (manual edit)");
-
-      const jobs: { label: string; from: string | null; text: string | null; current: string | null; field: string; maxLen: number }[] = [
-        { label: "title", from: prod.titleLanguage, text: prod.title, current: keepTitle ? prod.titleEn : null, field: "titleEn", maxLen: 300 },
-        { label: "description", from: prod.descriptionLanguage, text: prod.description, current: keepDesc ? prod.descriptionEn : null, field: "descriptionEn", maxLen: 1500 },
-      ];
-      for (const j of jobs) {
-        job.progress(`${j.label}: …`);
-        if (!j.text || !j.from) {
-          if (j.text) parts.push(`${j.label} ✗ (unknown source language)`);
-          continue;
-        }
-        if (j.current) {
-          parts.push(`${j.label} kept (manual edit)`);
-          continue;
-        }
-        sourceTexts.push(j.text);
-        await invalidateTranslations([j.text], j.from);
-        const [en] = await translateMany([{ text: j.text, from: j.from }]);
-        if (en) {
-          const data: Record<string, string> = { [j.field]: en.slice(0, j.maxLen) };
-          const originField = `${j.field === "titleEn" ? "title" : "description"}EnOrigin`;
-          data[originField] = "auto";
-          const hashField = `${j.field === "titleEn" ? "title" : "description"}SourceHash`;
-          data[hashField] = sourceHash(j.text);
-          await prisma.product.update({ where: { erpNumber: erp }, data }).catch(() => null);
-          parts.push(`${j.label} ✓`);
-        } else {
-          parts.push(`${j.label} ✗ (service failed — will retry on the next pass)`);
-        }
-      }
-
-      // specs: structured JSON pairs only, numbers/units untouched — same as
-      // the central pass; the re-translation here re-uses translateEverything
-      // semantics via a direct per-pair call
-      if (prod.specs && prod.specsLanguage && !keepSpecs) {
-        job.progress("specs: …");
-        await invalidateTranslations([prod.specs], prod.specsLanguage);
-        const { retranslateSpecsForProduct } = await import("@/lib/specsTranslate");
-        const ok = await retranslateSpecsForProduct(prod.erpNumber, prod.specs, prod.specsLanguage);
-        parts.push(ok ? "specs ✓" : "specs ✗ (service failed — will retry on the next pass)");
-      }
-
-      const result = `Re-translation of ${erp}: ${parts.join(", ")}`;
-      job.progress(result);
-      revalidatePath("/admin");
-      revalidatePath(`/products/${erp}`);
-      return result;
-    },
-  });
-  if (!started) {
-    setFlash("All background job slots are busy — try again in a moment.", false);
+  const from = p.titleLanguage || null;
+  if (!p.title || !from) {
+    setFlash(`Cannot test: ${erp} has no title or no known source language.`, false);
+    revalidatePath("/admin");
+    return;
+  }
+  const t0 = Date.now();
+  const res = await translateOne(p.title, from, to, { deadlineMs: 15000 });
+  const ms = Date.now() - t0;
+  if (res.status === "ok" || res.status === "cache" || res.status === "unchanged") {
+    setFlash(`Pair test ${from}→${to} (${ms}ms, ${res.status}): “${p.title}” → “${res.result}”.`);
   } else {
-    setFlash(`Re-translation of ${erp} started as a background job${replaceManual ? " (manual translations will be replaced)" : ""}. Watch progress in the Jobs tab.`);
+    setFlash(`Pair test ${from}→${to} failed after ${ms}ms (status: ${res.status}). Original text is shown to visitors while the pair is unavailable.`, false);
   }
   revalidatePath("/admin");
   revalidatePath(`/products/${erp}`);
 }
 
+// Drops the persistent cache entries for this product's source texts so the
+// next on-demand request performs fresh inference rather than replaying the
+// cache. Product records are never modified.
 export async function adminResetTranslations(formData: FormData) {
   await guard();
   const erp = String(formData.get("erp") || "").trim();
   const p = await prisma.product.findUnique({ where: { erpNumber: erp } });
   if (!p) throw new Error("Unknown product");
-  // drop the cached results for this product's source texts so the next pass
-  // produces genuinely fresh translations rather than replaying the cache
-  const texts: { text: string; from: string }[] = [];
-  if (p.title && p.titleLanguage) texts.push({ text: p.title, from: p.titleLanguage });
-  if (p.description && p.descriptionLanguage) texts.push({ text: p.description, from: p.descriptionLanguage });
-  if (p.specs && p.specsLanguage) texts.push({ text: p.specs, from: p.specsLanguage });
-  let invalidated = 0;
-  if (texts.length) {
-    const [t, d, s] = await Promise.all([
-      invalidateTranslations(texts.filter((x) => x.from === p.titleLanguage).map((x) => x.text), p.titleLanguage!),
-      invalidateTranslations(texts.filter((x) => x.from === p.descriptionLanguage).map((x) => x.text), p.descriptionLanguage!),
-      invalidateTranslations(texts.filter((x) => x.from === p.specsLanguage).map((x) => x.text), p.specsLanguage!),
-    ]);
-    invalidated = t + d + s;
+  const groups = new Map<string, string[]>();
+  for (const [text, lang] of [
+    [p.title, p.titleLanguage],
+    [p.description, p.descriptionLanguage],
+    [p.specs, p.specsLanguage],
+  ] as const) {
+    if (text && lang) {
+      const list = groups.get(lang) ?? [];
+      list.push(text);
+      groups.set(lang, list);
+    }
   }
-  await prisma.product.update({
-    where: { erpNumber: erp },
-    data: { titleEn: null, titleEnOrigin: null, descriptionEn: null, descriptionEnOrigin: null, specsEn: null, specsEnOrigin: null },
-  });
-  setFlash(`Cleared stored translations for ${erp}${invalidated ? ` (${invalidated} cache entries removed)` : ""} — the translation pass will re-translate it.`);
+  let invalidated = 0;
+  for (const [lang, texts] of groups) {
+    invalidated += await invalidateTranslations(texts, lang);
+  }
+  setFlash(`Invalidated ${invalidated} cache entries for ${erp} — the next page view will re-translate on demand. Product records were not modified.`);
   revalidatePath("/admin");
 }
 

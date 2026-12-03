@@ -4,6 +4,7 @@ import { BRANDS, SUB_LINES } from "@/lib/lidl/catalog";
 import { enabledCountries } from "@/lib/countries";
 import { ProductCard } from "@/components/ProductCard";
 import { productImageSrcs } from "@/lib/images";
+import { displayLang, translateCardDisplay } from "@/lib/display";
 import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
@@ -81,6 +82,13 @@ export default async function Home() {
 
   const familyCount = [...new Map(BRANDS.map((b) => [b.family, b])).values()].length;
 
+  // on-demand display translation for the visible cards (batched, cached)
+  const lang = await displayLang();
+  const [dealsDisplay, freshDisplay] = await Promise.all([
+    translateCardDisplay(deals.map((l) => ({ erpNumber: l.erpNumber, title: l.product.title, listing: l })), lang),
+    translateCardDisplay(fresh.map((p) => ({ erpNumber: p.erpNumber, title: p.title, listing: p.listings.find((x) => x.currentPrice != null) ?? p.listings[0] ?? null })), lang),
+  ]);
+
   return (
     <div>
       <section className="hero">
@@ -142,7 +150,13 @@ export default async function Home() {
         ) : (
           <div className="grid">
             {deals.map((l) => (
-              <ProductCard key={l.id} product={{ ...l.product, imageSrcs: productImageSrcs(l.product) }} listing={l} />
+              <ProductCard
+                key={l.id}
+                product={{ ...l.product, imageSrcs: productImageSrcs(l.product) }}
+                listing={l}
+                titleDisplay={dealsDisplay.get(l.erpNumber)?.title}
+                promoDisplay={dealsDisplay.get(l.erpNumber)?.promo}
+              />
             ))}
           </div>
         )}
@@ -161,7 +175,15 @@ export default async function Home() {
           <div className="grid">
             {fresh.map((p) => {
               const l = p.listings.find((x) => x.currentPrice != null) ?? p.listings[0];
-              return <ProductCard key={p.erpNumber} product={{ ...p, imageSrcs: productImageSrcs(p) }} listing={l} />;
+              return (
+                <ProductCard
+                  key={p.erpNumber}
+                  product={{ ...p, imageSrcs: productImageSrcs(p) }}
+                  listing={l}
+                  titleDisplay={freshDisplay.get(p.erpNumber)?.title}
+                  promoDisplay={freshDisplay.get(p.erpNumber)?.promo}
+                />
+              );
             })}
           </div>
         )}

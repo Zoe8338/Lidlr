@@ -13,6 +13,9 @@ import { emailConfigured } from "@/lib/mail";
 import { countryFlag, fmtDate } from "@/lib/format";
 import { productImageSrcs } from "@/lib/images";
 import { ArchiveLink, type ArchiveSnapshot } from "@/components/ArchiveLink";
+import { displayLang, translateDisplayMap, translateLongText, specValueTranslatable } from "@/lib/display";
+import { dictFor } from "@/lib/i18n/dictionaries";
+import { langForCountry } from "@/lib/langs";
 
 export const dynamic = "force-dynamic";
 
@@ -20,7 +23,9 @@ export async function generateMetadata({ params }: { params: Promise<{ erp: stri
   const { erp } = await params;
   const product = await prisma.product.findUnique({ where: { erpNumber: erp } });
   if (!product) return { title: "Product not found — Lidlr" };
-  const title = product.titleEn || product.title;
+  // Metadata/SEO stays on the canonical stored source text — machine-translated
+  // display output is never baked into the page metadata.
+  const title = product.title;
   return {
     title: `${title} — price across EU Lidl shops — Lidlr`,
     description: `Track ${product.brandName ?? "Lidl own-brand"} ${title} (ERP ${erp}): current prices per EU country in EUR, price history, weekly in-store deals, manuals and availability alerts.`,
@@ -145,12 +150,46 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
     });
     archivesByCountry.set(a.countryCode, list);
   }
+  // Specs come from the canonical source-language JSON — English columns are
+  // legacy data and are no longer preferred for display.
   let specs: [string, string][] = [];
   try {
-    const raw = product.specsEn ?? product.specs;
-    const parsed = raw ? (JSON.parse(raw) as { k: string; v: string }[]) : [];
+    const parsed = product.specs ? (JSON.parse(product.specs) as { k: string; v: string }[]) : [];
     specs = parsed.map((s) => [s.k, s.v]);
   } catch {}
+
+  // ---- on-demand display translation (batched for the whole page) ----------
+  const tr = dictFor(await displayLang());
+  const locale = await displayLang();
+  const titleFrom = product.titleLanguage ?? langForCountry(best?.countryCode ?? product.listings[0]?.countryCode) ?? "en";
+  const descFrom = product.descriptionLanguage ?? titleFrom;
+  const specsFrom = product.specsLanguage ?? descFrom;
+  const descriptionDisplay = product.description ? await translateLongText(product.description, descFrom, locale) : null;
+  const specItems = specs.flatMap(([k, v], i) => {
+    const items = [{ key: `spec:k:${i}`, text: k, from: specsFrom }];
+    if (specValueTranslatable(v)) items.push({ key: `spec:v:${i}`, text: v, from: specsFrom });
+    return items;
+  });
+  const listingItems = product.listings.flatMap((l) => {
+    const from = langForCountry(l.countryCode) ?? "en";
+    const items = [];
+    if (l.stockText?.trim()) items.push({ key: `stock:${l.id}`, text: l.stockText, from });
+    if (l.promo?.trim()) items.push({ key: `promo:${l.id}`, text: l.promo, from });
+    return items;
+  });
+  const displayMap = await translateDisplayMap(
+    [
+      { key: "title", text: product.title, from: titleFrom },
+      ...specItems,
+      ...listingItems,
+    ],
+    locale,
+  );
+  const titleDisplay = displayMap.get("title") ?? product.title;
+  const specDisplay: [string, string][] = specs.map(([k, v], i) => [
+    displayMap.get(`spec:k:${i}`) ?? k,
+    displayMap.get(`spec:v:${i}`) ?? v,
+  ]);
 
   return (
     <div style={{ padding: "8px 0 24px" }}>
@@ -159,15 +198,13 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
       </div>
 
       <div className="pd-top">
-        <Gallery images={galleryImages} title={product.title} />
+        <Gallery images={galleryImages} title={titleDisplay} />
         <div className="pd-info">
           <div>
             {product.brandName ? <p className="pd-brand">{product.brandName}</p> : null}
             <h1 className="pd-title">
-              {product.titleEn || product.title}
-              {product.titleEn && product.titleEn !== product.title ? (
-                <span className="orig">{product.title}</span>
-              ) : null}
+              {titleDisplay}
+              {titleDisplay !== product.title ? <span className="orig">{product.title}</span> : null}
             </h1>
             <p className="pd-meta">
               ERP {product.erpNumber} · First seen {fmtDate(product.firstSeen)}
@@ -213,7 +250,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
           <div className="pd-actions">
             <TrackDialog
               erp={erp}
-              productTitle={product.title}
+              productTitle={titleDisplay}
               countries={COUNTRIES.filter((c) => c.enabled).map((c) => ({ code: c.code, name: c.name }))}
               signedIn={!!user}
               whatsappReady={!!user?.notifyWhatsapp &&
@@ -237,17 +274,23 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
         </div>
       </div>
 
-      {(product.descriptionEn || product.description || specs.length) ? (
+      {(product.description || specs.length) ? (
         <section className="pd-section details-block">
           <h2 className="section">Description &amp; specifications</h2>
           <div className="pd-cols">
-            {product.descriptionEn || product.description ? (
+            {product.description ? (
               <div style={{ flex: 2, minWidth: 260 }}>
-                {/* English-only: the original-language text is shown only as a
-                    fallback while no translation exists yet. */}
+                {/* On-demand translated description in the visitor's language;
+                    the original Lidl wording stays reachable via the toggle. */}
                 <DescriptionBox
-                  primary={product.descriptionEn || product.description}
-                  alt={product.descriptionEn ? null : product.description}
+                  primary={descriptionDisplay ?? product.description}
+                  original={product.description}
+                  labels={{
+                    showOriginal: tr("detail.showOriginal"),
+                    showTranslation: tr("detail.showTranslation"),
+                    readMore: "Read more ▾",
+                    readLess: "Show less ▴",
+                  }}
                 />
               </div>
             ) : (
@@ -258,7 +301,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
             {specs.length ? (
               <table className="prices specs" style={{ flex: 1, minWidth: 220, alignSelf: "flex-start" }}>
                 <tbody>
-                  {specs.map(([k, v]) => (
+                  {specDisplay.map(([k, v]) => (
                     <tr key={k}>
                       <td style={{ color: "var(--muted)", whiteSpace: "nowrap" }}>{k}</td>
                       <td>{v}</td>
@@ -314,11 +357,15 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
                         )}
                       </td>
                       <td>{wasEur != null ? fmtEur(wasEur) : ""}</td>
-                      {/* English text when translated, local-language fallback otherwise */}
+                      {/* On-demand translated listing text; original fallback */}
                       <td className={l.stockOk ? "stock-ok" : "stock-out"}>
-                        {l.stockOk ? (l.stockTextEn ?? l.stockText ?? "Available online") : (l.stockTextEn ?? l.stockText) || "Out of stock online"}
+                        {l.stockText
+                          ? displayMap.get(`stock:${l.id}`) ?? l.stockText
+                          : l.stockOk
+                            ? tr("detail.availableOnline")
+                            : tr("card.outOfStock")}
                       </td>
-                      <td>{l.promoEn ?? (l.promo || "")}</td>
+                      <td>{l.promo ? displayMap.get(`promo:${l.id}`) ?? l.promo : ""}</td>
                       <td>{l.priceUpdatedAt ? fmtDate(l.priceUpdatedAt) : ""}</td>
                       <td className="cell-store">
                         {l.url ? (
@@ -333,7 +380,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
                         ) : null}
                         {archivesByCountry.get(l.countryCode)?.length ? (
                           <ArchiveLink
-                            productTitle={product.titleEn || product.title}
+                            productTitle={product.title}
                             snapshots={archivesByCountry.get(l.countryCode)!}
                             latestLabel={archivesByCountry.get(l.countryCode)![0].label}
                             interactive={process.env.ARCHIVE_INTERACTIVE === "1"}

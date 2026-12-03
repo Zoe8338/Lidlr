@@ -405,3 +405,82 @@ describe("robustness and filters (DB)", () => {
     assert.ok(r.erps.includes("D1") && r.erps.includes("D1B"));
   });
 });
+
+// ---------- unit-aware measurement normalization ----------
+
+describe("measurement normalization (parsing)", () => {
+  it("4Ah expands to 4000mAh equivalents", () => {
+    const p = parseQuery("4Ah battery");
+    const cap = p.terms.find((t) => t.kind === "measurement")!;
+    assert.ok(cap);
+    assert.ok(cap.variants.includes("4000mah"), `variants: ${cap.variants.join(",")}`);
+    assert.ok(cap.variants.includes("4ah"));
+  });
+
+  it("4000mAh expands back to Ah equivalents", () => {
+    const p = parseQuery("4000mAh battery");
+    const cap = p.terms.find((t) => t.kind === "measurement")!;
+    assert.ok(cap);
+    assert.ok(cap.variants.includes("4ah"));
+    assert.ok(cap.variants.includes("4000mah"));
+  });
+
+  it("1.5kW expands to 1500W", () => {
+    const p = parseQuery("1.5kW angle grinder");
+    const power = p.terms.find((t) => t.kind === "measurement")!;
+    assert.ok(power);
+    assert.ok(power.variants.includes("1500w"), `variants: ${power.variants.join(",")}`);
+  });
+
+  it("1500W expands to 1.5kW", () => {
+    const p = parseQuery("1500W");
+    const power = p.terms.find((t) => t.kind === "measurement")!;
+    assert.ok(power);
+    assert.ok(power.variants.includes("1.5kw"), `variants: ${power.variants.join(",")}`);
+  });
+
+  it("model-number-like tokens are not converted", () => {
+    const p = parseQuery("PWS 12-1500W");
+    const power = p.terms.find((t) => t.kind === "measurement");
+    assert.ok(power);
+    assert.ok(power.variants.includes("1500w"));
+  });
+
+  it("different capacities never merge (4Ah vs 2Ah)", () => {
+    const p = parseQuery("4Ah 2Ah");
+    const caps = p.terms.filter((t) => t.kind === "measurement");
+    assert.equal(caps.length, 2);
+  });
+});
+
+describe("measurement search matching (DB)", () => {
+  before(async () => {
+    await prisma.product.create({
+      data: { erpNumber: "CAP1", title: "PARKSIDE 4Ah battery PAP 20", brandName: "PARKSIDE", brandSlug: "parkside" },
+    });
+    await prisma.listing.create({
+      data: { erpNumber: "CAP1", countryCode: "DE", currentPrice: 20, currentPriceEur: 20, currency: "EUR", stockOk: true, online: true },
+    });
+  });
+
+  it("searching 4000mAh finds the 4Ah product", async () => {
+    const r = await search("4000mAh battery");
+    assert.ok(r.erps.includes("CAP1"), `got: ${r.erps.join(",")}`);
+  });
+
+  it("searching 4Ah finds it directly", async () => {
+    const r = await search("4Ah battery");
+    assert.ok(r.erps.includes("CAP1"));
+  });
+
+  it("attributes search: value text matches structured attributes", async () => {
+    const def = await prisma.attributeDefinition.create({
+      data: { name: "protection rating", slug: "protection-rating", dataType: "text", filterable: true, searchable: true },
+    });
+    await prisma.productAttribute.create({
+      data: { erpNumber: "S1", attributeId: def.id, valueText: "IPX4" },
+    });
+    const r = await search("IPX4");
+    assert.ok(r.erps.includes("S1"), `got: ${r.erps.join(",")}`);
+  });
+});

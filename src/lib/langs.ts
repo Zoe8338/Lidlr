@@ -10,6 +10,105 @@ import { COUNTRIES } from "./lidl/catalog.ts";
 
 export const TARGET_LANG = (process.env.TRANSLATE_TARGET || "en").toLowerCase().trim();
 
+// ---- Website UI languages ---------------------------------------------------
+//
+// Languages the Lidlr interface itself can be displayed in. This is independent
+// of the storefront source languages: a visitor may browse the German Lidl shop
+// with a Polish UI. The default/source dictionary is English; every other entry
+// needs a maintained dictionary in src/lib/i18n/dictionaries.ts.
+//
+// Each UI language must also be reachable as a translation TARGET for dynamic
+// Lidl-originated content. Directional pairs are verified against the Mozilla
+// model registry (verified 2026-12-03): every language below has a Release
+// en->xx model, so any storefront source can reach it either directly
+// (xx->yy where the registry has the pair) or via a controlled English pivot
+// (xx->en plus en->yy). Routes are resolved at runtime from the sidecar's
+// actual pair list — never assumed from a language code alone.
+export type UiLanguage = {
+  code: string;
+  englishName: string;
+  nativeName: string;
+};
+
+export const UI_LANGUAGES: readonly UiLanguage[] = [
+  { code: "en", englishName: "English", nativeName: "English" },
+  { code: "de", englishName: "German", nativeName: "Deutsch" },
+  { code: "fr", englishName: "French", nativeName: "Français" },
+  { code: "nl", englishName: "Dutch", nativeName: "Nederlands" },
+  { code: "it", englishName: "Italian", nativeName: "Italiano" },
+  { code: "es", englishName: "Spanish", nativeName: "Español" },
+  { code: "pt", englishName: "Portuguese", nativeName: "Português" },
+  { code: "pl", englishName: "Polish", nativeName: "Polski" },
+  { code: "cs", englishName: "Czech", nativeName: "Čeština" },
+  { code: "sk", englishName: "Slovak", nativeName: "Slovenčina" },
+  { code: "hu", englishName: "Hungarian", nativeName: "Magyar" },
+  { code: "bg", englishName: "Bulgarian", nativeName: "Български" },
+];
+
+const UI_LANG_CODES = new Set(UI_LANGUAGES.map((l) => l.code));
+
+// Strict allowlist check — an untrusted locale string must never reach HTML
+// (lang attribute), cookies, or translation-service requests.
+export function isUiLanguage(lang: string | null | undefined): lang is string {
+  return Boolean(lang) && UI_LANG_CODES.has((lang ?? "").toLowerCase().trim());
+}
+
+export function normalizeUiLanguage(lang: string | null | undefined): string | null {
+  const c = (lang ?? "").toLowerCase().trim();
+  return UI_LANG_CODES.has(c) ? c : null;
+}
+
+export function uiLanguageLabel(code: string): string {
+  const l = UI_LANGUAGES.find((x) => x.code === code);
+  return l ? `${l.nativeName} (${l.englishName})` : code;
+}
+
+// ---- Translation routes ------------------------------------------------------
+//
+// A pair is directional: de->en proves nothing about en->de or de->pl. Where a
+// direct model is unavailable, a controlled pivot through English is used ONLY
+// when both directional legs exist. The resolved route is recorded in the
+// translation cache provenance (pivot legs keep their own cache entries), so
+// diagnostics can always tell a direct translation from a pivoted one.
+export type TranslationRoute =
+  | { type: "direct"; legs: [string, string] }
+  | { type: "pivot"; legs: [string, string, string, string] } // from->en, en->to
+  | { type: "none"; legs: [] };
+
+// Static snapshot of the Mozilla registry (verified 2026-12-03) covering the
+// Lidl storefront source languages and the UI target languages above. Used to
+// answer "which route exists" without a sidecar round-trip; the live pair list
+// from the service always wins at request time. "*" = Nightly-only model.
+const KNOWN_PAIRS: ReadonlySet<string> = new Set([
+  // xx -> en
+  "de-en", "fr-en", "it-en", "es-en", "pt-en", "nl-en", "pl-en", "cs-en",
+  "hu-en", "bg-en", "sl-en", "fi-en", "et-en", "sk-en", "ro-en", "el-en",
+  "sv-en", "da-en", "lt-en", "lv-en", "hr-en*",
+  // en -> xx
+  "en-de", "en-fr", "en-it", "en-es", "en-pt", "en-nl", "en-pl", "en-cs",
+  "en-hu", "en-bg", "en-sl", "en-fi", "en-et", "en-sk", "en-ro", "en-el",
+  "en-sv", "en-da", "en-lt", "en-lv",
+]);
+
+function knownPair(from: string, to: string): boolean {
+  return KNOWN_PAIRS.has(`${from}-${to}`);
+}
+
+// Resolve how source-language content can reach a UI target language.
+// Never guesses: if neither a direct pair nor both pivot legs are known,
+// the route is "none" and the caller must show the original text.
+export function translationRoute(from: string, to: string): TranslationRoute {
+  const src = (from ?? "").toLowerCase().trim();
+  const dst = (to ?? "").toLowerCase().trim();
+  if (!src || !dst) return { type: "none", legs: [] };
+  if (src === dst) return { type: "direct", legs: [src, dst] };
+  if (knownPair(src, dst)) return { type: "direct", legs: [src, dst] };
+  if (src !== "en" && dst !== "en" && knownPair(src, "en") && knownPair("en", dst)) {
+    return { type: "pivot", legs: [src, "en", "en", dst] };
+  }
+  return { type: "none", legs: [] };
+}
+
 // locale "pt_PT" / "pt-PT" -> "pt"
 export function localeToLang(locale: string | null | undefined): string {
   return (locale || "").split(/[-_]/)[0].toLowerCase();

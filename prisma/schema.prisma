@@ -324,6 +324,10 @@ model User {
   email          String         @unique
   // Preferred language for outgoing emails (ISO 639-1); null = English.
   language       String?
+  // Saved WEBSITE language preference (Lidlr UI), independent of the email
+  // preference above and of the Lidl country being browsed. Written only by an
+  // explicit language-selector choice; null = not chosen yet.
+  websiteLanguage String?
   notifyEmail    Boolean        @default(true)
   notifyWhatsapp Boolean        @default(false)
   whatsappPhone  String?
@@ -564,6 +568,26 @@ model TranslationCache {
 
   @@index([sourceLang, targetLang])
   @@index([modelVersion])
+}
+
+// One row per finished on-demand translation item (success, cache hit,
+// failure, unsupported pair, no route). Powers the admin dashboard's
+// translation activity metrics over selectable time ranges. Kept small and
+// pruned on a schedule — it never stores text content, only counts, sizes and
+// durations.
+model TranslationEvent {
+  id         Int      @id @default(autoincrement())
+  sourceLang String
+  targetLang String
+  // translated | cache | failed | unsupported | no_route
+  status     String
+  chars      Int
+  durationMs Int
+  at         DateTime @default(now())
+
+  @@index([at])
+  @@index([sourceLang, targetLang, at])
+  @@index([status, at])
 }
 
 // Durable record of every background job started from the admin dashboard.

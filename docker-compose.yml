@@ -18,22 +18,20 @@ services:
       # Weekly full crawl + daily tracking evaluation run inside the container by default.
       # Set to "1" to disable the scheduler and drive crawls yourself.
       SCHEDULER_DISABLED: ""
-      # Auto-translate titles + descriptions (default target English).
-      # One engine only: the bundled Bergamot sidecar below — Mozilla Firefox
-      # Translations models running fully locally (CPU), no API keys, no rate
-      # limits, no external requests. Set AUTO_TRANSLATE empty to disable
-      # translation entirely.
+      # On-demand translation of Lidl content into the visitor's website
+      # language. One engine only: the bundled Bergamot sidecar below —
+      # Mozilla Firefox Translations models running fully locally (CPU), no
+      # API keys, no rate limits, no external requests. Set AUTO_TRANSLATE
+      # empty to disable translation entirely.
       AUTO_TRANSLATE: "${AUTO_TRANSLATE:-1}"
       TRANSLATE_TARGET: "${TRANSLATE_TARGET:-en}"
       TRANSLATION_SERVICE_URL: "${TRANSLATION_SERVICE_URL-http://bergamot:8900}"
+      # max render wait for on-demand translations before showing originals
+      TRANSLATION_RENDER_DEADLINE_MS: "${TRANSLATION_RENDER_DEADLINE_MS:-3000}"
       # parallel requests to the translation sidecar (each is one CPU-bound
       # inference; keep modest on small servers)
       TRANSLATION_MAX_CONCURRENCY: "${TRANSLATION_MAX_CONCURRENCY:-4}"
       TRANSLATION_TIMEOUT_MS: "${TRANSLATION_TIMEOUT_MS:-30000}"
-      # 24 h double-check pass: verifies stored automatic translations against
-      # their source hashes and re-translates stale/missing ones (manual edits
-      # are never touched).
-      RECONCILE_LIMIT: "${RECONCILE_LIMIT:-}"
       # Session signing secret. Leave empty to auto-generate and persist one
       # in the data volume, or set your own random string.
       AUTH_SECRET: "${AUTH_SECRET:-}"

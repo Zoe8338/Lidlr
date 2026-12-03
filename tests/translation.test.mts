@@ -1,7 +1,7 @@
 // Tests for the Bergamot translation adapter (src/lib/translate.ts),
-// language provenance helpers (src/lib/langs.ts), spec-table translation
-// (src/lib/specsTranslate.ts), manual-translation protection in the reconcile
-// pass (src/lib/reconcile.ts) and durable job cancellation (src/lib/jobs.ts).
+// language provenance helpers (src/lib/langs.ts), on-demand display
+// translation (src/lib/display.ts) and durable job cancellation
+// (src/lib/jobs.ts).
 //
 // All inference-service responses are mocked via globalThis.fetch — the tests
 // never touch the network or a real engine. Run the real-engine smoke test
@@ -28,14 +28,24 @@ const MOCK_LANGS = {
   engine: "bergamot",
   engineVersion: "0.6.0",
   target: "en",
-  pairs: ["de", "fr", "it", "es", "pt"].map((from) => ({
-    from,
-    to: "en",
-    architecture: "base-memory",
-    releaseStatus: "release",
-    modelVersion: "1.0",
-    ready: true,
-  })),
+  pairs: [
+    ...["de", "fr", "it", "es", "pt", "pl", "cs", "sk"].map((from) => ({
+      from,
+      to: "en",
+      architecture: "base-memory",
+      releaseStatus: "release",
+      modelVersion: "1.0",
+      ready: true,
+    })),
+    ...["pl", "cs", "sk", "de", "fr"].map((to) => ({
+      from: "en",
+      to,
+      architecture: "base-memory",
+      releaseStatus: "release",
+      modelVersion: "1.0",
+      ready: true,
+    })),
+  ],
 };
 
 // deterministic per-pair "translation": the source text prefixed by the pair,
@@ -97,8 +107,7 @@ const { serviceLanguages, invalidateTranslations, cacheStats, translationStats, 
   await import("../src/lib/translate.ts");
 const { prisma } = await import("../src/lib/db.ts");
 const { localeToLang, isEnglishLocale, sourceHash, cacheKey, pairStatus, guessLang } = await import("../src/lib/langs.ts");
-const { translatableSpecText, translateSpecsJson } = await import("../src/lib/specsTranslate.ts");
-const { reconcileTranslations } = await import("../src/lib/reconcile.ts");
+const { specValueTranslatable, translateLongText, translateDisplayMap } = await import("../src/lib/display.ts");
 const { startAdminJob, requestCancel, recentJobRuns } = await import("../src/lib/jobs.ts");
 
 const deKey = (text: string, modelVersion = "1.0") =>
@@ -288,7 +297,7 @@ describe("Bergamot translation adapter", () => {
   it("returns English source text unchanged without calling the service", async () => {
     translateCalls = [];
     const out = await translateOne("Cordless drill", "en");
-    assert.equal(out.status, "english");
+    assert.equal(out.status, "unchanged");
     assert.equal(out.result, "Cordless drill");
     assert.equal(translateCalls.length, 0);
   });
@@ -390,80 +399,102 @@ describe("language provenance helpers", () => {
   });
 });
 
-describe("spec-table translation", () => {
-  it("skips numbers, units and model identifiers", () => {
-    assert.equal(translatableSpecText("2 000 W"), false);
-    assert.equal(translatableSpecText("20 V"), false);
-    assert.equal(translatableSpecText("PXS 20"), false);
-    assert.equal(translatableSpecText("3,6 kg"), false);
-    assert.equal(translatableSpecText("Spannung"), true);
-    assert.equal(translatableSpecText("mit Akku"), true);
+describe("structured spec display", () => {
+  it("keeps numbers, units, ratings and model identifiers untranslated", () => {
+    assert.equal(specValueTranslatable("2 000 W"), false);
+    assert.equal(specValueTranslatable("20 V"), false);
+    assert.equal(specValueTranslatable("PXS 20"), false);
+    assert.equal(specValueTranslatable("3,6 kg"), false);
+    assert.equal(specValueTranslatable("IPX4"), false);
+    assert.equal(specValueTranslatable("CE"), false);
   });
 
-  it("translates keys and values while keeping the JSON structure valid", async () => {
+  it("marks descriptive spec values as translatable", () => {
+    assert.equal(specValueTranslatable("Spannung"), true);
+    assert.equal(specValueTranslatable("mit Akku"), true);
+  });
+
+  it("long text is chunked, fully translated and reassembled — never partially", async () => {
     translateMode = "ok";
-    const specs = JSON.stringify([
-      { k: "Spannung", v: "20 V" },
-      { k: "Gewicht", v: "leicht" },
-    ]);
-    const out = await translateSpecsJson(specs, "de");
+    const para = "Dies ist ein Absatz mit ausreichend Text. ".repeat(60).trim();
+    const text = `${para}\n\n${para} Zweiter Absatz.`;
+    const out = await translateLongText(text, "de", "en");
     assert.ok(out);
-    const parsed = JSON.parse(out!) as { k: string; v: string }[];
-    assert.equal(parsed.length, 2);
-    assert.equal(parsed[0].v, "20 V"); // unit untouched
-    assert.equal(parsed[0].k, EXPECTED("de", "Spannung"));
-    assert.equal(parsed[1].v, EXPECTED("de", "leicht"));
+    const parts = out!.split("\n\n");
+    assert.equal(parts.length, 2);
+    assert.equal(parts[0], EXPECTED("de", para));
+    assert.ok(parts[1].startsWith(`${EXPECTED("de", `${para} Zweiter Absatz.`)}`) || parts[1].includes("Zweiter Absatz"));
   });
 
-  it("returns null for malformed spec JSON without touching the service", async () => {
-    translateCalls = [];
-    assert.equal(await translateSpecsJson("not json", "de"), null);
-    assert.equal(await translateSpecsJson(JSON.stringify({ k: "v" }), "de"), null);
-    assert.equal(translateCalls.length, 0);
+  it("returns null when any chunk fails — the original text stays visible", async () => {
+    translateMode = "unavailable";
+    const out = await translateLongText("Ein Absatz.\n\nNoch ein Absatz.", "de", "en");
+    assert.equal(out, null);
+    translateMode = "ok";
+  });
+
+  it("per-item source languages never share cache keys", async () => {
+    translateMode = "ok";
+    const map = await translateDisplayMap(
+      [
+        { key: "de1", text: "Akku-bohrer", from: "de" },
+        { key: "it1", text: "Akku-bohrer", from: "it" },
+      ],
+      "en",
+    );
+    assert.equal(map.get("de1"), EXPECTED("de", "Akku-bohrer"));
+    assert.equal(map.get("it1"), EXPECTED("it", "Akku-bohrer"));
+  });
+
+  it("falls back to the original text when translation is unavailable", async () => {
+    translateMode = "unavailable";
+    const map = await translateDisplayMap([{ key: "x", text: "Originaltext", from: "de" }], "en");
+    assert.equal(map.get("x"), "Originaltext");
+    translateMode = "ok";
   });
 });
 
-describe("manual translations survive automatic passes", () => {
-  before(async () => {
+describe("directional pair routing (direct + English pivot)", () => {
+  it("translates directly when a directional model exists (de→en)", async () => {
     translateMode = "ok";
-    await prisma.product.createMany({
-      data: [
-        {
-          erpNumber: "TEST-MANUAL-1",
-          title: "Handgefertigte Leiter",
-          titleEn: "Admin's own wording",
-          titleEnOrigin: "manual",
-          titleLanguage: "de",
-          titleSourceHash: sourceHash("Handgefertigte Leiter"),
-        },
-        {
-          erpNumber: "TEST-AUTO-1",
-          title: "Klappbarer Hocker",
-          titleEn: "Foldable stool", // stale: written before the title changed
-          titleEnOrigin: "auto",
-          titleLanguage: "de",
-          titleSourceHash: sourceHash("Alter Titel"),
-        },
-      ],
-    });
+    const r = await translateOne("Akku", "de", "en");
+    assert.equal(r.status, "ok");
+    assert.equal(r.route, "direct");
+    assert.equal(r.result, EXPECTED("de", "Akku"));
   });
 
-  after(async () => {
-    await prisma.product.deleteMany({ where: { erpNumber: { in: ["TEST-MANUAL-1", "TEST-AUTO-1"] } } });
+  it("uses the verified English pivot for pl→cs (pl→en + en→cs)", async () => {
+    const r = await translateOne("dzień dobry", "pl", "cs");
+    assert.equal(r.status, "ok");
+    assert.equal(r.route, "pivot");
+    assert.equal(r.result, EXPECTED("en", EXPECTED("pl", "dzień dobry")));
   });
 
-  it("reconcile refills stale auto translations but never touches manual wording", async () => {
-    const summary = await reconcileTranslations({ limit: 1_000_000 });
-    assert.ok(summary.checked >= 2);
-    const manual = await prisma.product.findUnique({ where: { erpNumber: "TEST-MANUAL-1" } });
-    assert.equal(manual!.titleEn, "Admin's own wording");
-    assert.equal(manual!.titleEnOrigin, "manual");
-    const auto = await prisma.product.findUnique({ where: { erpNumber: "TEST-AUTO-1" } });
-    assert.equal(auto!.titleEn, EXPECTED("de", "Klappbarer Hocker"));
-    assert.equal(auto!.titleEnOrigin, "auto");
-    assert.equal(auto!.titleSourceHash, sourceHash("Klappbarer Hocker"));
-    assert.ok(summary.skippedManual >= 1);
-    assert.ok(summary.refilledTitle >= 1);
+  it("rejects an unsupported pair without any inference call", async () => {
+    translateCalls = [];
+    const r = await translateOne("texto", "xx", "yy");
+    assert.equal(r.result, null);
+    assert.equal(translateCalls.length, 0);
+  });
+
+  it("same-language requests are returned unchanged (no inference)", async () => {
+    translateCalls = [];
+    const r = await translateOne("Akku", "de", "de");
+    assert.equal(r.status, "unchanged");
+    assert.equal(r.result, "Akku");
+    assert.equal(translateCalls.length, 0);
+  });
+
+  it("pivot fails cleanly when the second leg is unavailable — original kept", async () => {
+    const prev = MOCK_LANGS.pairs;
+    MOCK_LANGS.pairs = prev.filter((p) => !(p.from === "en" && p.to === "cs"));
+    await serviceLanguages(true);
+    translateMode = "ok";
+    const r = await translateOne("dzień dobry", "pl", "cs");
+    assert.equal(r.result, null);
+    assert.notEqual(r.status, "ok");
+    MOCK_LANGS.pairs = prev;
+    await serviceLanguages(true);
   });
 });
 

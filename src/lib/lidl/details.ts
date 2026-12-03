@@ -38,6 +38,112 @@ function firstMatch(html: string, re: RegExp): string | null {
 
 export type ProductDetails = { description?: string; specs?: { k: string; v: string }[] };
 
+// Structured product data from JSON-LD (schema.org/Product) and Open Graph
+// meta tags. Tolerant of missing/malformed blocks; values are kept exactly as
+// published (no invention, no normalization). Used to enrich records with
+// fields the visible-HTML parser cannot reach (brand, GTIN, gallery images).
+export type StructuredProduct = {
+  title?: string;
+  brand?: string;
+  gtin?: string;
+  sku?: string;
+  mpn?: string;
+  description?: string;
+  category?: string;
+  images: string[];
+  specs: { k: string; v: string }[];
+};
+
+function collectLdProducts(node: unknown, out: Record<string, unknown>[]): void {
+  if (Array.isArray(node)) {
+    for (const n of node) collectLdProducts(n, out);
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  const obj = node as Record<string, unknown>;
+  const t = obj["@type"];
+  if (t === "Product" || (Array.isArray(t) && t.includes("Product"))) out.push(obj);
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === "object") collectLdProducts(v, out);
+  }
+}
+
+function asString(v: unknown): string | undefined {
+  if (typeof v === "string" && v.trim()) return v.trim();
+  if (typeof v === "number") return String(v);
+  return undefined;
+}
+
+export function parseProductJsonLd(html: string): StructuredProduct {
+  const out: StructuredProduct = { images: [], specs: [] };
+  const products: Record<string, unknown>[] = [];
+  for (const m of html.matchAll(/<script[^>]*type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      collectLdProducts(JSON.parse(m[1].trim()), products);
+    } catch {
+      // malformed block — try the next one
+    }
+  }
+  const images = new Set<string>();
+  for (const p of products) {
+    out.title ||= asString(p.name);
+    out.brand ||= asString((p.brand as { name?: unknown } | undefined)?.name) ?? asString(p.brand);
+    out.gtin ||= asString(p.gtin) ?? asString(p.gtin8) ?? asString(p.gtin12) ?? asString(p.gtin13) ?? asString(p.gtin14);
+    out.sku ||= asString(p.sku);
+    out.mpn ||= asString(p.mpn);
+    out.description ||= asString(p.description);
+    out.category ||= asString(p.category);
+    const img = p.image;
+    for (const v of Array.isArray(img) ? img : [img]) {
+      const url = typeof v === "string" ? v : asString((v as { url?: unknown } | undefined)?.url);
+      if (url && /^https:\/\//i.test(url)) images.add(url);
+    }
+    const props = p.additionalProperty;
+    for (const a of Array.isArray(props) ? props : props ? [props] : []) {
+      const prop = a as { name?: unknown; value?: unknown };
+      const k = asString(prop?.name);
+      const v = asString(prop?.value);
+      if (k && v && v.length <= 120) out.specs.push({ k: k.slice(0, 100), v });
+    }
+  }
+  out.images = [...images].slice(0, 10);
+  out.specs = out.specs.slice(0, 30);
+  return out;
+}
+
+function metaContent(html: string, property: string): string | null {
+  const re = new RegExp(`<meta[^>]+(?:property|name)=["']${property}["'][^>]*content=["']([^"']*)["']`, "i");
+  const re2 = new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]*(?:property|name)=["']${property}["']`, "i");
+  const m = html.match(re) ?? html.match(re2);
+  return m ? decodeEntitiesBasic(m[1]) : null;
+}
+
+function decodeEntitiesBasic(s: string): string {
+  return s
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .trim();
+}
+
+export function parseOgMeta(html: string): { title?: string; description?: string; image?: string; price?: string; currency?: string } {
+  const title = metaContent(html, "og:title") ?? undefined;
+  const description = metaContent(html, "og:description") ?? undefined;
+  const image = metaContent(html, "og:image") ?? undefined;
+  const price = metaContent(html, "product:price:amount") ?? undefined;
+  const currency = metaContent(html, "product:price:currency") ?? undefined;
+  return {
+    ...(title ? { title: title.slice(0, 300) } : {}),
+    ...(description ? { description: description.slice(0, 1500) } : {}),
+    ...(image && /^https:\/\//i.test(image) ? { image } : {}),
+    ...(price ? { price } : {}),
+    ...(currency ? { currency } : {}),
+  };
+}
+
 // localised "home" breadcrumb roots to drop
 const BREADCRUMB_ROOT = /^(home|startseite|start|accueil|inicio|início|prima|homepage|startpagina| home page)$/i;
 
@@ -89,6 +195,11 @@ const FEATURE_HEADING =
 
 export function parseDetails(html: string): ProductDetails {
   const out: ProductDetails = {};
+
+  // structured data first — visible-HTML extraction below wins when both
+  // exist, because the rendered page reflects what shoppers actually see
+  const ld = parseProductJsonLd(html);
+  const og = parseOgMeta(html);
 
   const short = firstMatch(html, /class="short-description__description"[^>]*>([\s\S]*?)<\/(?:div|section)>/);
   const raw = firstMatch(html, /<article class="content-tabs__description[^"]*"[^>]*>([\s\S]*?)<\/article>/);
@@ -142,5 +253,45 @@ export function parseDetails(html: string): ProductDetails {
     }
   }
   if (specs.length) out.specs = specs.slice(0, 12);
+
+  // fill gaps from structured data — never overwrite better HTML-extracted
+  // values, and never invent fields that neither source provides
+  if (!out.description) {
+    const fallback = (og.description ?? ld.description)?.trim();
+    if (fallback) out.description = fallback.slice(0, 1200);
+  }
+  if (out.specs) {
+    const seen = new Set(out.specs.map((s) => s.k.toLowerCase()));
+    for (const s of ld.specs) {
+      if (seen.has(s.k.toLowerCase())) continue;
+      seen.add(s.k.toLowerCase());
+      out.specs.push(s);
+      if (out.specs.length >= 30) break;
+    }
+  } else if (ld.specs.length) {
+    out.specs = ld.specs;
+  }
   return out;
+}
+
+// Identity fields from JSON-LD/OG for enrichment: brand, GTIN/EAN, gallery.
+// Callers decide what to store — nothing here mutates the DB.
+export function parseProductIdentity(html: string): {
+  brand?: string;
+  gtin?: string;
+  sku?: string;
+  mpn?: string;
+  images: string[];
+} {
+  const ld = parseProductJsonLd(html);
+  const og = parseOgMeta(html);
+  const images = [...ld.images];
+  if (og.image && !images.includes(og.image)) images.unshift(og.image);
+  return {
+    ...(ld.brand ? { brand: ld.brand } : {}),
+    ...(ld.gtin ? { gtin: ld.gtin } : {}),
+    ...(ld.sku ? { sku: ld.sku } : {}),
+    ...(ld.mpn ? { mpn: ld.mpn } : {}),
+    images: images.slice(0, 10),
+  };
 }

@@ -5,15 +5,19 @@ import { useEffect, useState } from "react";
 export type ToastItem = { id: string; ok: boolean; title: string; detail?: string | null };
 
 const TOAST_MS = 10_000;
+const MAX_VISIBLE = 4;
 
 // Toast-style notifications; each one disappears by itself after 10 seconds
 // (or immediately via the × button). A thin progress bar mirrors the countdown.
+// Duplicate ids are dropped (one event = one notification) and at most
+// MAX_VISIBLE toasts are shown at once.
 export function ToastStack({ items }: { items: ToastItem[] }) {
-  const [visible, setVisible] = useState<ToastItem[]>(items);
+  const [visible, setVisible] = useState<ToastItem[]>(() => dedupe(items));
 
   useEffect(() => {
-    setVisible(items);
-    const timers = items.map((t) =>
+    const next = dedupe(items);
+    setVisible(next);
+    const timers = next.map((t) =>
       setTimeout(() => setVisible((v) => v.filter((x) => x.id !== t.id)), TOAST_MS),
     );
     return () => timers.forEach(clearTimeout);
@@ -38,4 +42,15 @@ export function ToastStack({ items }: { items: ToastItem[] }) {
       ))}
     </div>
   );
+}
+
+function dedupe(items: ToastItem[]): ToastItem[] {
+  const seen = new Set<string>();
+  const out: ToastItem[] = [];
+  for (const t of items) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    out.push(t);
+  }
+  return out.slice(0, MAX_VISIBLE);
 }

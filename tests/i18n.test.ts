@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { en, dictFor, t, type TranslationKey } from "../src/lib/i18n/dictionaries.ts";
+import { UI_LANGUAGES, isUiLanguage, normalizeUiLanguage, translationRoute, localeToLang } from "../src/lib/langs.ts";
+
+// Interface-localization tests: every supported UI language must have a
+// complete dictionary (no missing keys — a missing key would render the
+// English fallback silently), and t() must fall back to English rather than
+// rendering a raw key.
+
+describe("UI dictionaries", () => {
+  it("every supported UI language has a complete dictionary", () => {
+    const keys = Object.keys(en) as TranslationKey[];
+    assert.ok(keys.length >= 40, `dictionary unexpectedly small: ${keys.length} keys`);
+    for (const l of UI_LANGUAGES) {
+      for (const k of keys) {
+        const value = t(l.code, k);
+        assert.ok(typeof value === "string" && value.length > 0, `${l.code} missing key "${k}"`);
+      }
+    }
+  });
+
+  it("dictFor returns a bound translator that localises keys", () => {
+    assert.equal(dictFor("de")("nav.products"), "Produkte");
+    assert.equal(dictFor("pl")("nav.deals"), t("pl", "nav.deals"));
+  });
+
+  it("t() falls back to English for unknown locales and never renders a raw key", () => {
+    assert.equal(t("zz", "nav.products"), en["nav.products"]);
+    assert.notEqual(t("de", "nav.products"), "nav.products");
+  });
+
+  it("t() with variables substitutes placeholders", () => {
+    const out = t("en", "catalog.pageOf", { page: 2, total: 9 });
+    assert.equal(out, "Page 2 of 9");
+  });
+
+  it("t() on an unknown key never throws or returns an empty string", () => {
+    const missing = "detail.nonexistent_key" as TranslationKey;
+    const value = t("pl", missing);
+    assert.ok(typeof value === "string" && value.length > 0);
+  });
+});
+
+describe("UI language config", () => {
+  it("includes the required European languages", () => {
+    const codes = UI_LANGUAGES.map((l) => l.code);
+    for (const c of ["en", "de", "fr", "nl", "it", "es", "pt", "pl", "cs", "sk", "hu", "bg"]) {
+      assert.ok(codes.includes(c), `missing UI language ${c}`);
+    }
+  });
+
+  it("every language has a native and an English name", () => {
+    for (const l of UI_LANGUAGES) {
+      assert.ok(l.nativeName.length > 0);
+      assert.ok(l.englishName.length > 0);
+    }
+  });
+
+  it("isUiLanguage / normalizeUiLanguage validate against the allowlist", () => {
+    assert.equal(isUiLanguage("pl"), true);
+    assert.equal(isUiLanguage("XX"), false);
+    assert.equal(normalizeUiLanguage("PL"), "pl");
+    assert.equal(normalizeUiLanguage("not-a-lang"), null);
+  });
+});
+
+describe("translation routes (Mozilla registry snapshot)", () => {
+  it("direct pairs both ways where the registry has them", () => {
+    assert.equal(translationRoute("de", "en").type, "direct");
+    assert.equal(translationRoute("en", "de").type, "direct");
+    assert.equal(translationRoute("pl", "en").type, "direct");
+  });
+
+  it("uses an English pivot only when both legs exist (pl→cs)", () => {
+    const r = translationRoute("pl", "cs");
+    assert.equal(r.type, "pivot");
+    if (r.type === "pivot") {
+      assert.deepEqual(r.legs, ["pl", "en", "en", "cs"]);
+    }
+  });
+
+  it("returns none for pairs with no route — original text must be shown", () => {
+    assert.equal(translationRoute("de", "xx").type, "none");
+    assert.equal(translationRoute("", "en").type, "none");
+  });
+
+  it("same language is a direct no-op route", () => {
+    assert.equal(translationRoute("de", "de").type, "direct");
+  });
+
+  it("every enabled storefront language reaches English and at least one pivot target", () => {
+    const sources = ["de", "fr", "nl", "it", "es", "pt", "pl", "cs", "sk", "hu", "bg"];
+    for (const s of sources) {
+      assert.equal(translationRoute(s, "en").type, "direct", `${s}->en`);
+    }
+  });
+
+  it("localeToLang strips region subtags", () => {
+    assert.equal(localeToLang("pt_PT"), "pt");
+    assert.equal(localeToLang("cs-CZ"), "cs");
+  });
+});

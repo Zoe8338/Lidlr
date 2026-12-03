@@ -3,8 +3,11 @@ import Link from "next/link";
 import { currentUser } from "@/lib/auth";
 import { isAdminEmail } from "@/lib/admin";
 import { logout } from "@/app/actions";
+import { getLocale, uiLanguageOptions } from "@/lib/i18n/locale";
+import { dictFor } from "@/lib/i18n/dictionaries";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { SiteNav } from "@/components/SiteNav";
+import { LanguagePicker } from "@/components/LanguagePicker";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -48,9 +51,11 @@ export const viewport: Viewport = {
 const THEME_SCRIPT = `(function(){try{var t=localStorage.getItem("lidlr_theme");if(t!=="light"&&t!=="dark"){t=window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.dataset.theme=t;}catch(e){}})()`;
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
-  const user = await currentUser();
+  const [user, locale] = await Promise.all([currentUser(), getLocale()]);
+  const tr = dictFor(locale);
+  const langOptions = uiLanguageOptions();
   return (
-    <html lang="en" data-theme="light">
+    <html lang={locale} data-theme="light">
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
       </head>
@@ -60,29 +65,38 @@ export default async function RootLayout({ children }: { children: React.ReactNo
             <Link href="/" className="logo">
               LIDLR
             </Link>
-            <SiteNav />
+            <SiteNav
+              labels={{
+                products: tr("nav.products"),
+                deals: tr("nav.deals"),
+                new: tr("nav.new"),
+                archive: tr("nav.archive"),
+                tracking: tr("nav.tracking"),
+              }}
+            />
             <form className="header-search" action="/products" role="search">
               <input
                 type="search"
                 name="q"
-                placeholder="Search products, brands, ERP…"
-                aria-label="Search products"
+                placeholder={tr("header.searchPlaceholder")}
+                aria-label={tr("header.search")}
                 maxLength={120}
               />
-              <button type="submit" aria-label="Search">
+              <button type="submit" aria-label={tr("header.search")}>
                 <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
                   <path d="M11.7 10.3a6 6 0 1 0-1.4 1.4l3.5 3.5 1.4-1.4zM6.5 10.5a4 4 0 1 1 0-8 4 4 0 0 1 0 8" />
                 </svg>
               </button>
             </form>
             <div className="spacer" />
+            <LanguagePicker current={locale} options={langOptions} label={tr("header.language")} />
             <ThemeToggle />
             {user ? (
               <div className="userbar">
                 {/* For admins the email chip itself is the way into /admin —
                     no separate nav link, so the dashboard stays unlisted. */}
                 {isAdminEmail(user.email) ? (
-                  <Link className="userchip" href="/admin" title={`${user.email} — open admin dashboard`}>
+                  <Link className="userchip" href="/admin" title={tr("header.admin")}>
                     {user.email}
                   </Link>
                 ) : (
@@ -92,13 +106,13 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                 )}
                 <form action={logout}>
                   <button className="button ghost" type="submit">
-                    Sign out
+                    {tr("header.signOut")}
                   </button>
                 </form>
               </div>
             ) : (
-              <Link className="button" href="/login">
-                Sign in
+              <Link className="button login-cta" href="/login">
+                {tr("header.signIn")}
               </Link>
             )}
           </div>
@@ -108,17 +122,13 @@ export default async function RootLayout({ children }: { children: React.ReactNo
         </main>
         <footer className="site container">
           <div className="footer-links">
-            <Link href="/privacy">Privacy</Link>
+            <Link href="/privacy">{tr("footer.privacy")}</Link>
             <span>·</span>
-            <Link href="/cookies">Cookies</Link>
+            <Link href="/cookies">{tr("footer.cookies")}</Link>
             <span>·</span>
-            <Link href="/terms">Terms</Link>
+            <Link href="/terms">{tr("footer.terms")}</Link>
           </div>
-          <p>
-            Lidlr is an independent tracker and is not affiliated with Lidl. Prices and availability come from
-            Lidl’s public online shops, may be delayed and do not confirm availability on your local store’s
-            shelves.
-          </p>
+          <p>{tr("footer.disclaimer")}</p>
         </footer>
       </body>
     </html>

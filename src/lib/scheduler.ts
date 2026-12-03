@@ -5,14 +5,11 @@ import { deliverPendingNotifications } from "./notify.ts";
 import { fetchLeaflets, evaluateLeafletOffers } from "./leaflets.ts";
 import { fetchManuals } from "./manuals.ts";
 import { fetchImages } from "./images.ts";
-import { reconcileTranslations } from "./reconcile.ts";
-import { translateEverything } from "./translateAll.ts";
 
 const TICK_MS = 10 * 60 * 1000;
 const CRAWL_HOUR = Number(process.env.CRAWL_HOUR || 5); // local time of each shop
 const MIN_GAP_MS = 22 * 3600 * 1000;
 const LEAFLET_INTERVAL_MS = Number(process.env.LEAFLET_INTERVAL_MS || 12 * 3600 * 1000);
-const RECONCILE_INTERVAL_MS = Number(process.env.RECONCILE_INTERVAL_MS || 24 * 3600 * 1000);
 
 const TZ: Record<string, string> = {
   DE: "Europe/Berlin", AT: "Europe/Vienna", FR: "Europe/Paris", IT: "Europe/Rome",
@@ -48,7 +45,6 @@ function localHour(cc: string): number {
 const lastCrawl = new Map<string, number>();
 const lastLeafletFetch = new Map<string, number>();
 let lastLeaflets = 0;
-let lastReconcile = 0;
 let boot = true;
 let busy = false;
 
@@ -112,10 +108,6 @@ async function tick() {
     if (crawled) {
       await safe("track-eval", () => evaluateTrackings());
       await safe("notif-delivery", () => deliverPendingNotifications());
-      // central language-aware translation pass (same logic as the admin
-      // "Translate everything" job — titles, descriptions, specs, listing
-      // texts, leaflet offers)
-      await safe("translate-everything", () => translateEverything({ max: Number(process.env.TRANSLATE_BACKFILL_PER_RUN || 500) }));
       await safe("manuals+descriptions", () => fetchManuals({ maxPerRun: 150 }));
       await safe("image-archive", () => fetchImages({ maxPerRun: 400 }));
     }
@@ -141,7 +133,6 @@ async function tick() {
       }
       await safe("track-eval", () => evaluateTrackings());
       await safe("notif-delivery", () => deliverPendingNotifications());
-      await safe("translate-everything", () => translateEverything({ max: Number(process.env.TRANSLATE_BACKFILL_PER_RUN || 500) }));
       await safe("leaflets", () => fetchLeaflets());
       await safe("leaflet-offers", () => evaluateLeafletOffers());
       await safe("notif-delivery-2", () => deliverPendingNotifications());
@@ -159,11 +150,11 @@ async function tick() {
       await safe("leaflet-offers", () => evaluateLeafletOffers());
       await safe("notif-delivery-3", () => deliverPendingNotifications());
     }
-    // translation double-check: every 24 h re-run a rotating batch through the
-    // provider chain and fix stored values that don't match
-    if (Date.now() - lastReconcile > RECONCILE_INTERVAL_MS) {
-      lastReconcile = Date.now();
-      await safe("reconcile-translations", () => reconcileTranslations());
+    // prune translation diagnostics older than 30 days
+    if (boot === false && Date.now() - lastLeaflets > LEAFLET_INTERVAL_MS) {
+      await safe("tr-event-prune", () => prisma.translationEvent.deleteMany({
+        where: { at: { lt: new Date(Date.now() - 30 * 24 * 3600 * 1000) } },
+      }));
     }
   } finally {
     busy = false;

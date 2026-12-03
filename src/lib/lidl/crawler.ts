@@ -292,7 +292,7 @@ export async function evaluateTrackings(): Promise<number> {
       ) {
         signal = {
           erpNumber: p.erpNumber,
-          title: p.titleEn || p.title,
+          title: p.title,
           kind: "target",
           message: `Target price reached in ${listing.countryCode}: now ${nowSn.price.toFixed(2)} ${listing.currency ?? ""} (your target ≤ ${target})`,
         };
@@ -301,21 +301,21 @@ export async function evaluateTrackings(): Promise<number> {
       } else if (nowSn.price != null && beforeSn.price != null && nowSn.price < beforeSn.price) {
         signal = {
           erpNumber: p.erpNumber,
-          title: p.titleEn || p.title,
+          title: p.title,
           kind: "price_drop",
           message: `Price drop in ${listing.countryCode}: ${beforeSn.price.toFixed(2)} → ${nowSn.price.toFixed(2)} ${listing.currency ?? ""}`,
         };
       } else if (beforeSn.available === false && nowSn.available === true) {
         signal = {
           erpNumber: p.erpNumber,
-          title: p.titleEn || p.title,
+          title: p.title,
           kind: "restock",
           message: `Back in stock in ${listing.countryCode}${nowSn.price != null ? ` at ${nowSn.price.toFixed(2)} ${listing.currency ?? ""}` : ""}`,
         };
       } else if (nowSn.promo && nowSn.promo !== beforeSn.promo) {
         signal = {
           erpNumber: p.erpNumber,
-          title: p.titleEn || p.title,
+          title: p.title,
           kind: "on_sale",
           message: `New promo in ${listing.countryCode}: ${nowSn.promo}`,
         };

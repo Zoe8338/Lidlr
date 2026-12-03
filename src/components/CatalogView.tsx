@@ -21,6 +21,7 @@ import { productImageSrcs } from "@/lib/images";
 import { CheckboxGroup, ParamSelect, ViewToggle, FilterButton, type GroupOption } from "@/components/Filters";
 import { PageNumbers } from "@/components/Pager";
 import { parseQuery, suggestionQuery } from "@/lib/searchQuery";
+import { displayLang, translateCardDisplay } from "@/lib/display";
 
 // Shared catalogue view: one filtering implementation used by /products and
 // the dedicated brand/category pages. All state lives in the URL.
@@ -68,8 +69,15 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
   if (preset?.brandSlug && !merged.brand) merged.brand = preset.brandSlug;
   if (preset?.categorySlug && !merged.category) merged.category = preset.categorySlug;
 
-  const filters = await resolveFilterSlugs(parseFilters(merged));
+  const filters = { ...(await resolveFilterSlugs(parseFilters(merged))), uiLang: await displayLang() };
   const [result, facets] = await Promise.all([runProductQuery(filters), getFacets(filters)]);
+  // on-demand display translation for this page's cards (batched, cached,
+  // falls back to the original Lidl text per item)
+  const lang = await displayLang();
+  const displayMap = await translateCardDisplay(
+    result.products.map((p) => ({ erpNumber: p.erpNumber, title: p.title, listing: p.listing })),
+    lang,
+  );
   const attributes = await getFilterableAttributes(filters.categoryIdsResolved ?? []);
   const textAttrOptions = await getTextAttributeOptions(
     attributes.filter((a) => a.dataType === "text").map((a) => a.id),
@@ -423,6 +431,8 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
                   key={p.erpNumber}
                   product={{ ...p, imageSrcs: productImageSrcs(p) }}
                   listing={p.listing ? { ...p.listing, stockOk: p.listing.stockOk } : undefined}
+                  titleDisplay={displayMap.get(p.erpNumber)?.title}
+                  promoDisplay={displayMap.get(p.erpNumber)?.promo}
                 />
               ))}
             </div>
@@ -453,7 +463,7 @@ export async function CatalogView({ searchParams, preset }: { searchParams: RawP
                         <Link href={`/products/${p.erpNumber}`}>{p.erpNumber}</Link>
                       </td>
                       <td className="pp-name">
-                        <Link href={`/products/${p.erpNumber}`}>{p.titleEn || p.title}</Link>
+                        <Link href={`/products/${p.erpNumber}`}>{displayMap.get(p.erpNumber)?.title ?? p.title}</Link>
                       </td>
                       <td>{p.brandName || p.brandSlug || ""}</td>
                       <td className="cell-eur">{p.listing?.currentPriceEur != null ? fmtEur(p.listing.currentPriceEur) : "—"}</td>

@@ -34,35 +34,35 @@ const ICONS = {
   ),
 };
 
-const ITEMS = [
-  { href: "/products", label: "Products", icon: ICONS.products },
-  { href: "/deals", label: "Deals", icon: ICONS.deals },
-  { href: "/new", label: "New", icon: ICONS.new },
-  { href: "/archive", label: "Archive", icon: ICONS.archive },
-  { href: "/alerts", label: "Tracking", icon: ICONS.tracking },
-];
-
-function isActive(pathname: string, href: string): boolean {
-  if (href === "/products") return pathname === "/products" || pathname.startsWith("/products/") || pathname.startsWith("/brand/") || pathname.startsWith("/category/");
-  return pathname === href || pathname.startsWith(`${href}/`);
-}
-
 // Desktop header links + fixed mobile bottom bar share one item list so the
-// navigation never diverges between breakpoints.
-export function SiteNav() {
+// navigation never diverges between breakpoints. Labels come from the active
+// UI dictionary (passed down from the server layout).
+export function SiteNav({ labels }: { labels: Record<string, string> }) {
   const pathname = usePathname() || "/";
+  const items = [
+    { href: "/products", label: labels.products, icon: ICONS.products },
+    { href: "/deals", label: labels.deals, icon: ICONS.deals },
+    { href: "/new", label: labels.new, icon: ICONS.new },
+    { href: "/archive", label: labels.archive, icon: ICONS.archive },
+    { href: "/alerts", label: labels.tracking, icon: ICONS.tracking },
+  ];
+  const isActive = (href: string) => {
+    if (href === "/products")
+      return pathname === "/products" || pathname.startsWith("/products/") || pathname.startsWith("/brand/") || pathname.startsWith("/category/");
+    return pathname === href || pathname.startsWith(`${href}/`);
+  };
   return (
     <>
       <nav className="main" aria-label="Main">
-        {ITEMS.map((item) => (
-          <Link key={item.href} href={item.href} className={isActive(pathname, item.href) ? "active" : ""}>
+        {items.map((item) => (
+          <Link key={item.href} href={item.href} className={isActive(item.href) ? "active" : ""}>
             {item.label}
           </Link>
         ))}
       </nav>
       <nav className="bottom-nav" aria-label="Mobile navigation">
-        {ITEMS.map((item) => (
-          <Link key={item.href} href={item.href} className={isActive(pathname, item.href) ? "active" : ""}>
+        {items.map((item) => (
+          <Link key={item.href} href={item.href} className={isActive(item.href) ? "active" : ""}>
             {item.icon}
             <span>{item.label}</span>
           </Link>

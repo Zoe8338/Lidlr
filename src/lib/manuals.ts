@@ -4,7 +4,7 @@ import https from "node:https";
 import path from "node:path";
 import { prisma } from "./db.ts";
 import { IMAGE_HOST_SUFFIXES, safeFetch } from "./net.ts";
-import { parseDetails, parseBreadcrumb } from "./lidl/details.ts";
+import { parseDetails, parseBreadcrumb, parseProductIdentity } from "./lidl/details.ts";
 import { ingestSourcePath } from "./sourcecategories.ts";
 import { COUNTRIES } from "./lidl/catalog.ts";
 import { localeToLang, sourceHash } from "./langs.ts";
@@ -18,29 +18,58 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export type ParsedManual = { url: string; title: string; language: string | null };
 
-// Extract description + specs from an already-fetched product page and store
-// them on the product (ParkPrice-style detail block). Source-language
-// provenance comes from the storefront the page was fetched from — the title
-// may have come from a different country, so the languages are tracked
-// separately. Translation is decoupled: the background pass fills the English
-// values later (manual edits there are protected via the origin metadata).
+// Extract description + specs (plus JSON-LD/OG identity data) from an
+// already-fetched product page and store them on the product. Existing, more
+// complete values are never replaced by a thinner crawl result — only missing
+// fields are filled. Source-language provenance comes from the storefront the
+// page was fetched from — the title may have come from a different country, so
+// the languages are tracked separately. Content is stored in the original
+// language only; display translation happens on demand at render time.
 export async function describeProduct(erpNumber: string, html: string, pageCountry: string | null): Promise<void> {
   const { description, specs } = parseDetails(html);
-  if (!description && !specs?.length) return;
+  const identity = parseProductIdentity(html);
+  if (!description && !specs?.length && !identity.brand && !identity.images.length) return;
+  const lang = pageCountry ? countryLang(pageCountry) : null;
   const data: Record<string, unknown> = {};
   if (description) {
     data.description = description;
-    data.descriptionLanguage = pageCountry ? countryLang(pageCountry) : null;
+    data.descriptionLanguage = lang;
     data.descriptionSourceHash = sourceHash(description);
   }
   if (specs?.length) {
     const json = JSON.stringify(specs);
     data.specs = json;
-    data.specsLanguage = pageCountry ? countryLang(pageCountry) : null;
+    data.specsLanguage = lang;
     data.specsSourceHash = sourceHash(json);
   }
+  if (identity.brand) data.brandName = identity.brand;
+  if (identity.images.length) {
+    data.imageUrl = identity.images[0];
+    data.images = JSON.stringify(identity.images);
+  }
+  // fill-in-only: never overwrite a more complete existing record
   try {
-    await prisma.product.update({ where: { erpNumber }, data });
+    const existing = await prisma.product.findUnique({
+      where: { erpNumber },
+      select: { description: true, specs: true, brandName: true, imageUrl: true, images: true, descriptionLanguage: true, specsLanguage: true },
+    });
+    if (!existing) return;
+    const patch: Record<string, unknown> = {};
+    if (data.description && !existing.description) {
+      patch.description = data.description;
+      patch.descriptionLanguage = lang;
+      patch.descriptionSourceHash = data.descriptionSourceHash;
+    }
+    if (data.specs && !existing.specs) {
+      patch.specs = data.specs;
+      patch.specsLanguage = lang;
+      patch.specsSourceHash = data.specsSourceHash;
+    }
+    if (data.brandName && !existing.brandName) patch.brandName = data.brandName;
+    if (data.imageUrl && !existing.imageUrl) patch.imageUrl = data.imageUrl;
+    if (data.images && !existing.images) patch.images = data.images;
+    if (!Object.keys(patch).length) return;
+    await prisma.product.update({ where: { erpNumber }, data: patch });
   } catch {
     // product may have been deleted mid-run — ignore
   }

@@ -35,14 +35,14 @@ export const WEIGHTS = {
 export type ScoreableProduct = {
   erpNumber: string;
   title: string;
-  titleEn: string | null;
+  titleEn?: string | null;
   brandName: string | null;
   brandSlug: string | null;
   category: string | null;
   description: string | null;
-  descriptionEn: string | null;
+  descriptionEn?: string | null;
   specs: string | null;
-  specsEn: string | null;
+  specsEn?: string | null;
   lastSeen: Date;
 };
 
@@ -59,16 +59,17 @@ function variantHit(field: string, term: SearchTerm): boolean {
 export function relevanceScore(p: ScoreableProduct, parsed: ParsedQuery): number {
   if (!parsed.terms.length) return 0;
 
-  const displayTitle = normalizeTerm(p.titleEn || p.title);
+  // originals are the source of truth for ranking — stored English columns
+  // are legacy overrides and no longer influence relevance
   const originalTitle = normalizeTerm(p.title);
   const brandName = normalizeTerm(p.brandName ?? "");
   const brandSlug = (p.brandSlug ?? "").toLowerCase();
   const category = normalizeTerm(p.category ?? "");
-  const specs = normalizeTerm(`${p.specsEn ?? ""} ${p.specs ?? ""}`);
-  const description = normalizeTerm(`${p.descriptionEn ?? ""} ${p.description ?? ""}`);
+  const specs = normalizeTerm(p.specs ?? "");
+  const description = normalizeTerm(p.description ?? "");
 
   let score = 0;
-  if (displayTitle === parsed.normalized || originalTitle === parsed.normalized) score += WEIGHTS.exactTitle;
+  if (originalTitle === parsed.normalized) score += WEIGHTS.exactTitle;
 
   let titleHits = 0;
   let synonymOnlyTerms = 0;
@@ -78,7 +79,7 @@ export function relevanceScore(p: ScoreableProduct, parsed: ParsedQuery): number
   let descriptionHit = false;
 
   for (const term of parsed.terms) {
-    const plainTitle = includes(displayTitle, term.raw) || includes(originalTitle, term.raw);
+    const plainTitle = includes(originalTitle, term.raw);
     const plainBrand = includes(brandName, term.raw) || includes(brandSlug, term.raw);
     const plainCategory = includes(category, term.raw);
     const plainSpecs = includes(specs, term.raw);
@@ -86,7 +87,7 @@ export function relevanceScore(p: ScoreableProduct, parsed: ParsedQuery): number
 
     if (plainTitle) {
       titleHits++;
-    } else if (variantHit(displayTitle, term) || variantHit(originalTitle, term)) {
+    } else if (variantHit(originalTitle, term)) {
       synonymOnlyTerms++;
     } else if (plainBrand || variantHit(brandName, term)) {
       brandHit = true;

@@ -11,14 +11,27 @@ export { parseQuery, variantsFor, tokenize, normalizeTerm, foldAccents, suggestC
 // `tokenize` is kept for compatibility; new code should use parseQuery().
 export type { ParsedQuery, SearchTerm, TermKind } from "./searchQuery";
 
-// Field list for text terms; brand terms additionally match brandSlug.
-const TERM_FIELDS = ["title", "titleEn", "brandName", "description", "descriptionEn", "specs", "specsEn", "category"] as const;
+// Field list for text terms (original source-language fields only); brand
+// terms additionally match brandSlug, every term also matches structured
+// attribute names/values.
+const TERM_FIELDS = ["title", "brandName", "description", "specs", "category"] as const;
 
 function termCondition(term: ParsedQuery["terms"][number]): Prisma.ProductWhereInput {
   const fields: string[] = [...TERM_FIELDS];
   if (term.kind === "brand") fields.push("brandSlug");
   return {
-    OR: term.variants.flatMap((v) => fields.map((f) => ({ [f]: { contains: v } }))),
+    OR: term.variants.flatMap(
+      (v): Prisma.ProductWhereInput[] => [
+        ...fields.map((f) => ({ [f]: { contains: v } })),
+        {
+          attributes: {
+            some: {
+              OR: [{ attribute: { name: { contains: v } } }, { valueText: { contains: v } }],
+            },
+          },
+        },
+      ],
+    ),
   };
 }
 

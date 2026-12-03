@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db";
 import { ProductCard } from "@/components/ProductCard";
 import { BRANDS } from "@/lib/lidl/catalog";
+import { displayLang, translateCardDisplay } from "@/lib/display";
 
 export const dynamic = "force-dynamic";
 
@@ -17,6 +18,12 @@ export default async function NewItems({ searchParams }: { searchParams: Promise
     orderBy: { firstSeen: "desc" },
     take: 120,
   });
+
+  const lang = await displayLang();
+  const displayMap = await translateCardDisplay(
+    products.map((p) => ({ erpNumber: p.erpNumber, title: p.title, listing: p.listings.find((x) => x.currentPrice != null) ?? p.listings[0] ?? null })),
+    lang,
+  );
 
   return (
     <div>
@@ -46,7 +53,15 @@ export default async function NewItems({ searchParams }: { searchParams: Promise
         <div className="grid">
           {products.map((p) => {
             const l = p.listings.find((x) => x.currentPrice != null) ?? p.listings[0];
-            return <ProductCard key={p.erpNumber} product={p} listing={l} />;
+            return (
+              <ProductCard
+                key={p.erpNumber}
+                product={p}
+                listing={l}
+                titleDisplay={displayMap.get(p.erpNumber)?.title}
+                promoDisplay={displayMap.get(p.erpNumber)?.promo}
+              />
+            );
           })}
         </div>
       )}

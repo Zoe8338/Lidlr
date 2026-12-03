@@ -5,6 +5,7 @@ import { brandScope, categoryScope } from "./taxonomy.ts";
 import { parsePriceOp } from "./search.ts";
 import { parseQuery } from "./searchQuery.ts";
 import { relevanceScore, type ScoreableProduct } from "./searchRanking.ts";
+import { translateQueryForSearch } from "./searchTranslate.ts";
 import type { ParsedQuery } from "./searchQuery.ts";
 
 // Single reusable filtering service for the catalogue, category/brand pages
@@ -50,6 +51,9 @@ export type ProductFilters = {
   // added to the brandSlug fallback so unlinked products still match, while
   // brandIdsResolved deliberately stays unexpanded for them
   brandBaseSlugs?: string[];
+  // visitor's website language — enables cross-language query translation
+  // when the original-language search finds nothing
+  uiLang?: string;
 };
 
 export const DEFAULT_PAGE_SIZE = 24;
@@ -205,7 +209,9 @@ export async function resolveFilterSlugs(f: ProductFilters): Promise<ProductFilt
 
 // ---------- where builders ----------
 
-const SEARCH_FIELDS = ["title", "titleEn", "brandName", "description", "descriptionEn", "specs", "specsEn", "category"] as const;
+// Original source-language fields only: stored English columns are legacy
+// overrides, not catalogue data — search must find what Lidl actually published.
+const SEARCH_FIELDS = ["title", "brandName", "description", "specs", "category"] as const;
 
 // Text matcher: AND across parsed query terms — every term must match the
 // product, each through OR over its variants (synonyms, plurals, corrections,
@@ -222,10 +228,19 @@ function searchCondition(f: ProductFilters, parsed: ParsedQuery): Prisma.Product
   if (parsed.terms.length) {
     or.push({
       AND: parsed.terms.map((term) => ({
-        OR: term.variants.flatMap((v) =>
-          SEARCH_FIELDS.map((field) => ({ [field]: { contains: v } })),
-        ).concat(
-          term.kind === "brand" ? term.variants.map((v) => ({ brandSlug: { contains: v } })) : [],
+        OR: term.variants.flatMap(
+          (v): Prisma.ProductWhereInput[] => [
+            ...SEARCH_FIELDS.map((field) => ({ [field]: { contains: v } })),
+            // structured attributes: spec/feature names and text values
+            {
+              attributes: {
+                some: {
+                  OR: [{ attribute: { name: { contains: v } } }, { valueText: { contains: v } }],
+                },
+              },
+            },
+            ...(term.kind === "brand" ? [{ brandSlug: { contains: v } }] : []),
+          ],
         ),
       })),
     });
@@ -438,9 +453,9 @@ function orderByFor(f: ProductFilters): Prisma.ProductOrderByWithRelationInput[]
     case "updated":
       return [{ lastSeen: "desc" }, { erpNumber: "asc" }];
     case "name-asc":
-      return [{ titleEn: "asc" }, { title: "asc" }, { erpNumber: "asc" }];
+      return [{ title: "asc" }, { erpNumber: "asc" }];
     case "name-desc":
-      return [{ titleEn: "desc" }, { title: "desc" }, { erpNumber: "asc" }];
+      return [{ title: "desc" }, { erpNumber: "asc" }];
     case "tracked":
       return [{ trackings: { _count: "desc" } }, { erpNumber: "asc" }];
     default:
@@ -465,14 +480,11 @@ async function relevanceSortedPage(
     select: {
       erpNumber: true,
       title: true,
-      titleEn: true,
       brandName: true,
       brandSlug: true,
       category: true,
       description: true,
-      descriptionEn: true,
       specs: true,
-      specsEn: true,
       lastSeen: true,
     },
     orderBy: [{ lastSeen: "desc" }, { erpNumber: "asc" }],
@@ -520,10 +532,44 @@ async function priceSortedPage(
   return { erpNumbers: keyed.slice(start, start + size).map((k) => k.erp), total: rows.length };
 }
 
+// Cross-language fallback: when the original-language search found nothing,
+// translate the full query into the source languages of the result scope and
+// offer those matches as additional OR branches. Never rewrites the user's
+// query or filters; a failed translation simply keeps the empty result.
+async function crossLanguageWhere(f: ProductFilters, base: Prisma.ProductWhereInput): Promise<Prisma.ProductWhereInput | null> {
+  if (!f.q || !f.uiLang || f.uiLang === "en") return null;
+  const ccList = f.countries.length ? f.countries : COUNTRIES.filter((c) => c.enabled).map((c) => c.code);
+  const sourceLangs = [
+    ...new Set(
+      ccList
+        .map((cc) => COUNTRIES.find((c) => c.code === cc)?.locale.split(/[-_]/)[0].toLowerCase())
+        .filter((l): l is string => Boolean(l)),
+    ),
+  ];
+  if (!sourceLangs.length) return null;
+  const translated = await translateQueryForSearch(f.q, f.uiLang, sourceLangs);
+  if (!translated.length) return null;
+  const branches: Prisma.ProductWhereInput[] = [];
+  for (const t of translated) {
+    const parsed = parseQuery(t.text);
+    if (!parsed.terms.length) continue;
+    const cond = searchCondition({ ...f, q: t.text, identifier: undefined, code: undefined }, parsed);
+    if (cond) branches.push(cond);
+  }
+  return branches.length ? { OR: [base, ...branches] } : null;
+}
+
 export async function runProductQuery(input: ProductFilters): Promise<ProductQueryResult> {
   const f = input.brandIdsResolved || input.categoryIdsResolved ? input : await resolveFilterSlugs(input);
-  const where = await buildProductWhere(f);
-  const total = await prisma.product.count({ where });
+  let where = await buildProductWhere(f);
+  let total = await prisma.product.count({ where });
+  if (total === 0) {
+    const widened = await crossLanguageWhere(f, where);
+    if (widened) {
+      where = widened;
+      total = await prisma.product.count({ where });
+    }
+  }
 
   let erpNumbers: string[] | undefined;
   if (total > 0) {

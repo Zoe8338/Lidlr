@@ -9,6 +9,7 @@ import { prisma } from "@/lib/db";
 import { currentAdmin, roleCan, adminRole, type AdminRole } from "@/lib/admin";
 import { COUNTRIES } from "@/lib/lidl/catalog";
 import { enabledCountries } from "@/lib/countries";
+import { UI_LANGUAGES, uiLanguageLabel } from "@/lib/langs";
 import { countryFlag, fmtDate, fmtDateTime, fmtArchiveStamp } from "@/lib/format";
 import { pagedJobRuns, recentJobRuns } from "@/lib/jobs";
 import {
@@ -34,7 +35,7 @@ import {
   adminDeleteProduct,
   adminRefetchDetails,
   adminResetTranslations,
-  adminRetranslateProduct,
+  adminTestProductTranslation,
   adminSaveProduct,
   adminSaveSpecs,
 } from "./productActions";
@@ -55,6 +56,8 @@ import { ToastStack, type ToastItem } from "@/components/Toast";
 import { AutoRefresh } from "@/components/AutoRefresh";
 import { PageNumbers } from "@/components/Pager";
 import HealthPanel from "./HealthPanel";
+import { Overview } from "./OverviewPanel";
+import { JobRunsTable } from "./JobRunsTable";
 
 export const dynamic = "force-dynamic";
 
@@ -118,8 +121,14 @@ function Tabs({ active, role }: { active: string; role: AdminRole }) {
 }
 
 // Action results + background-job status as toasts at the top of the site,
-// each disappearing by itself after 10 seconds. Job status comes from the
-// durable JobRun table, so it survives restarts.
+// each disappearing by itself after 10 seconds.
+// A page load is not a notification event: only a just-consumed flash
+// message (set by an action the admin just performed) or a job that is
+// running / finished within the last 2 minutes produces a toast. Older
+// finished/failed jobs are visible in the Jobs tab history instead of
+// replaying on every admin navigation.
+const JOB_TOAST_WINDOW_MS = 2 * 60 * 1000;
+
 async function AdminToasts() {
   const items: ToastItem[] = [];
   const flash = consumeFlash();
@@ -128,116 +137,26 @@ async function AdminToasts() {
   }
   const job = await readJobStatus();
   if (job) {
-    const running = job.status === "running";
-    items.push({
-      id: "job",
-      ok: running ? true : job.status === "succeeded",
-      title: running ? `Running: ${job.name}` : job.status === "succeeded" ? `Finished: ${job.name}` : `Failed: ${job.name}`,
-      detail: [
-        job.detail || job.error,
-        running ? `started ${fmtDate(job.startedAt)} — refresh for updates` : job.finishedAt ? `finished ${fmtDate(job.finishedAt)}` : null,
-      ]
-        .filter(Boolean)
-        .join("\n"),
-    });
+    const running = job.status === "running" || job.status === "cancelling";
+    const finishedRecently =
+      !running &&
+      job.finishedAt !== null &&
+      Date.now() - job.finishedAt.getTime() < JOB_TOAST_WINDOW_MS;
+    if (running || finishedRecently) {
+      items.push({
+        id: `job:${job.id}`,
+        ok: running ? true : job.status === "succeeded",
+        title: running ? `Running: ${job.name}` : job.status === "succeeded" ? `Finished: ${job.name}` : `Failed: ${job.name}`,
+        detail: [
+          job.detail || job.error,
+          running ? `started ${fmtDate(job.startedAt)} — refresh for updates` : job.finishedAt ? `finished ${fmtDate(job.finishedAt)}` : null,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      });
+    }
   }
   return <ToastStack items={items} />;
-}
-
-function JobRunsTable({ runs }: { runs: Awaited<ReturnType<typeof recentJobRuns>> }) {
-  if (!runs.length) return <div className="meta">No jobs have run yet.</div>;
-  const anyRunning = runs.some((r) => r.status === "running" || r.status === "cancelling");
-  const badgeColor = (r: Awaited<ReturnType<typeof recentJobRuns>>[number]) =>
-    r.status === "failed" ? "crimson" : r.status === "succeeded" ? "#1a7f37" : r.status === "cancelled" ? "#6b7280" : r.status === "cancelling" ? "#b58105" : undefined;
-  return (
-    <div style={{ display: "grid", gap: 8 }}>
-      {anyRunning ? <AutoRefresh seconds={5} /> : null}
-      {runs.map((r) => (
-        <div key={r.id} className="card" style={{ padding: "10px 14px", display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
-          <strong>{r.name}</strong>
-          <span className="badge" style={{ color: badgeColor(r) }}>
-            {r.stale ? "stale" : r.status}
-          </span>
-          <span className="meta">by {r.requestedBy ?? "—"}</span>
-          <span className="meta">started {fmtDateTime(r.startedAt)}</span>
-          {r.finishedAt ? <span className="meta">finished {fmtDateTime(r.finishedAt)}</span> : <span className="meta">running…</span>}
-          {r.status === "running" || r.status === "cancelling" ? (
-            <form action={adminCancelJob}>
-              <input type="hidden" name="runId" value={r.id} />
-              <button className="button danger" type="submit" style={{ padding: "4px 12px", fontSize: 12 }}>
-                {r.status === "cancelling" ? "Cancelling…" : "Cancel"}
-              </button>
-            </form>
-          ) : null}
-          {r.status === "running" || r.status === "cancelling" ? (
-            <code className="job-live" aria-label="Live job progress">
-              {(r.progress || "starting up — first progress lines appear here as the job works").split("\n").slice(-5).join("\n")}
-            </code>
-          ) : null}
-          {r.detail || r.error ? (
-            <code className="meta" style={{ flex: "1 1 100%", wordBreak: "break-all", whiteSpace: "pre-wrap" }}>
-              {(r.detail || r.error)?.slice(0, 400)}
-            </code>
-          ) : null}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-async function Overview() {
-  const [products, noTitle, noDesc, leaflets, offers, users, trackings, countryRows, runs] = await Promise.all([
-    prisma.product.count(),
-    prisma.product.count({ where: { titleEn: null } }),
-    prisma.product.count({ where: { description: null } }),
-    prisma.leaflet.count(),
-    prisma.leafletOffer.count(),
-    prisma.user.count(),
-    prisma.tracking.count(),
-    prisma.country.findMany(),
-    recentJobRuns(8),
-  ]);
-  const stateByCode = new Map(countryRows.map((c) => [c.code, c]));
-  return (
-    <>
-      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))" }}>
-        {[
-          ["Products", products],
-          ["Missing titles EN", noTitle],
-          ["Missing description", noDesc],
-          ["Leaflets", leaflets],
-          ["Leaflet offers", offers],
-          ["Users", users],
-          ["Trackings", trackings],
-        ].map(([label, n]) => (
-          <div key={String(label)} className="card" style={{ padding: 14 }}>
-            <div className="meta">{label}</div>
-            <div style={{ fontSize: 24, fontWeight: 700 }}>{n as number}</div>
-          </div>
-        ))}
-      </div>
-      <h2 style={{ marginTop: 24 }}>System health</h2>
-      <HealthPanel />
-      <h2 style={{ marginTop: 24 }}>Recent background jobs</h2>
-      <JobRunsTable runs={runs} />
-      <h2 style={{ marginTop: 24 }}>Crawler state per country</h2>
-      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))" }}>
-        {COUNTRIES.filter((c) => c.enabled).map((c) => {
-          const s = stateByCode.get(c.code);
-          return (
-            <div key={c.code} className="card" style={{ padding: 14 }}>
-              <div className="title">{countryFlag(c.code)} {c.name} <span className="badge">{c.code}</span></div>
-              <div className="meta">
-                last crawl: {s?.lastCrawledAt ? fmtDate(s.lastCrawledAt) : "never"}
-                <br />
-                last leaflets: {s?.lastLeafletAt ? fmtDate(s.lastLeafletAt) : "never"}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </>
-  );
 }
 
 async function Jobs({ page }: { page: number }) {
@@ -294,34 +213,31 @@ async function Jobs({ page }: { page: number }) {
         <button className="button" type="submit">Fetch leaflets</button>
       </form>
       <form action={adminRunJob} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
-        <input type="hidden" name="job" value="titles" />
-        <strong>Translate everything</strong>
+        <input type="hidden" name="job" value="tr-pair-test" />
+        <strong>Translation pair test</strong>
         <span className="meta">
-          Fills every missing English text with the self-hosted Bergamot engine
-          (Mozilla Firefox Translations): product titles, descriptions, spec
-          tables, price-table stock + promo texts, and leaflet-offer titles.
-          Each text is translated from its own source language; unsupported
-          language pairs are reported and left untranslated. Idempotent — only
-          untranslated or stale rows are touched, manual edits are never
-          overwritten. Optionally scope it to one source language, then choose
-          a per-run limit or translate all items on the website.
+          On-demand diagnostic: runs a REAL inference for one source → target
+          pair (following its direct model or English-pivot route) and reports
+          the result. The catalogue is translated on demand while visitors
+          browse — there is deliberately no bulk pre-translation job.
         </span>
-        <select name="tlang" defaultValue="" className="input">
-          <option value="">No selection — all languages</option>
-          {langOptions.map((l) => (
-            <option key={l.code} value={l.code}>{l.label}</option>
-          ))}
-        </select>
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <label className="check" style={{ whiteSpace: "nowrap" }}>
-            <input type="radio" name="scope" value="limit" defaultChecked /> Limit
+        <div style={{ display: "grid", gap: 8, gridTemplateColumns: "1fr 1fr" }}>
+          <label className="meta">from (storefront language)
+            <select name="from" defaultValue={langOptions[0]?.code ?? "de"} className="input">
+              {langOptions.map((l) => (
+                <option key={l.code} value={l.code}>{l.label}</option>
+              ))}
+            </select>
           </label>
-          <input className="input" name="max" type="number" placeholder="500" min={1} style={{ width: 90 }} />
-          <label className="check" style={{ whiteSpace: "nowrap" }}>
-            <input type="radio" name="scope" value="all" /> All items (whole website)
+          <label className="meta">to (website language)
+            <select name="to" defaultValue="en" className="input">
+              {UI_LANGUAGES.map((l) => (
+                <option key={l.code} value={l.code}>{uiLanguageLabel(l.code)}</option>
+              ))}
+            </select>
           </label>
         </div>
-        <button className="button" type="submit">Run translation pass</button>
+        <button className="button" type="submit">Run pair test</button>
       </form>
       <form action={adminRunJob} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
         <input type="hidden" name="job" value="manuals" />
@@ -334,12 +250,6 @@ async function Jobs({ page }: { page: number }) {
         <strong>Archive images</strong>
         {limitInput("limit (default 400)")}
         <button className="button" type="submit">Run image pass</button>
-      </form>
-      <form action={adminRunJob} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
-        <input type="hidden" name="job" value="reconcile" />
-        <strong>Translation double-check</strong>
-        {limitInput("limit (default 400)")}
-        <button className="button" type="submit">Run reconcile</button>
       </form>
       <form action={adminRunJob} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
         <input type="hidden" name="job" value="offers-eval" />
@@ -936,14 +846,18 @@ async function Products({ q, filter, page, keep, drop }: { q: string; filter: st
                 <input type="checkbox" name="removed" defaultChecked={p.removed} />
                 mark as removed (hides it from the catalog without deleting history)
               </label>
-              <label className="check">
-                <input type="checkbox" name="replaceManual" />
-                replace manually edited translations (leave unticked to keep them)
-              </label>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                 <button className="button" type="submit">Save fields</button>
-                <button className="button ghost" type="submit" formAction={adminRetranslateProduct}>Force re-translate now (background job)</button>
-                <button className="button ghost" type="submit" formAction={adminResetTranslations}>Clear translations (re-translate later)</button>
+                <label className="meta" style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                  test translation into
+                  <select name="to" defaultValue="en" className="input" style={{ width: "auto" }}>
+                    {UI_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>{l.code}</option>
+                    ))}
+                  </select>
+                </label>
+                <button className="button ghost" type="submit" formAction={adminTestProductTranslation}>Run diagnostic (no data changes)</button>
+                <button className="button ghost" type="submit" formAction={adminResetTranslations}>Invalidate translation cache</button>
                 <button className="button ghost" type="submit" formAction={adminRefetchDetails}>Re-fetch description + manuals from Lidl</button>
               </div>
             </form>
@@ -1476,12 +1390,12 @@ function fmtBytes(n: number): string {
 // supported pairs, cache statistics and last success/failure. Derived from
 // the sidecar's public endpoints + the local TranslationCache — no secrets.
 async function TranslationDiagnostics() {
-  const { translationDiagnostics } = await import("@/lib/translate");
+  const { translationDiagnostics, serviceUrl } = await import("@/lib/translate");
   const d = await translationDiagnostics();
   const fmt = (t: Date | null) => (t ? fmtDate(t) : "never");
   const rows: [string, string][] = [
     ["Engine", `${d.engine} ${d.engineVersion}`],
-    ["Service URL (internal)", d.serviceUrl],
+    ["Service URL (internal)", serviceUrl() || "not configured"],
     ["Auto-translation", d.configured ? "enabled" : "disabled"],
     ["Target language", d.target],
     ["Service state", d.phase ?? "unknown"],
@@ -2110,7 +2024,7 @@ async function Archives() {
 export default async function AdminPage({
   searchParams,
 }: {
-  searchParams: Promise<{ tab?: string; q?: string; cc?: string; kind?: string; page?: string; ppage?: string; jpage?: string; filter?: string; keep?: string; drop?: string; mq?: string; mf?: string; ms?: string }>;
+  searchParams: Promise<{ tab?: string; q?: string; cc?: string; kind?: string; page?: string; ppage?: string; jpage?: string; filter?: string; keep?: string; drop?: string; mq?: string; mf?: string; ms?: string; range?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect("/login?next=/admin");
@@ -2135,6 +2049,7 @@ export default async function AdminPage({
   const mq = (sp.mq || "").trim().slice(0, 120);
   const mf = ["unclaimed", "used"].includes(sp.mf || "") ? sp.mf! : "";
   const ms = ["name", "size"].includes(sp.ms || "") ? sp.ms! : "new";
+  const range = [7, 30, 90].includes(Number(sp.range)) ? Number(sp.range) : 30;
 
   return (
     <div>
@@ -2145,7 +2060,7 @@ export default async function AdminPage({
       </p>
       <Tabs active={tab} role={role} />
       <AdminToasts />
-      {tab === "overview" ? <Overview /> : null}
+      {tab === "overview" ? <Overview range={range} /> : null}
       {tab === "audit" ? <Audit page={page} /> : null}
       {tab === "products" ? <Products q={q} filter={filter} page={ppage} keep={keep} drop={drop} /> : null}
       {tab === "catalog" ? <CatalogPanel /> : null}

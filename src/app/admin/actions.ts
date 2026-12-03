@@ -80,7 +80,6 @@ async function runAdminJob(formData: FormData) {
   const { fetchLeaflets, evaluateLeafletOffers } = await import("@/lib/leaflets");
   const { fetchManuals } = await import("@/lib/manuals");
   const { fetchImages } = await import("@/lib/images");
-  const { reconcileTranslations } = await import("@/lib/reconcile");
 
   switch (job) {
     case "crawl-country":
@@ -110,40 +109,18 @@ async function runAdminJob(formData: FormData) {
         `${await evaluateLeafletOffers()} notifications created`,
       );
       break;
-    case "titles": {
-      // scope: optional source language (empty = everything) and either a
-      // per-run limit or all items on the website. A language expands to every
-      // enabled storefront using it.
-      const tlang = String(formData.get("tlang") || "").trim().toLowerCase();
-      const scope = String(formData.get("scope") || "limit").trim();
-      if (scope !== "limit" && scope !== "all") throw new Error("Invalid scope — use limit or all");
-      let scopeCountries: string[] | undefined;
-      let scopeLanguages: string[] | undefined;
-      let scopeLabel: string | null = null;
-      if (tlang && tlang !== "ALL") {
-        scopeCountries = COUNTRIES.filter((c) => c.enabled && c.locale.split("_")[0] === tlang).map((c) => c.code);
-        if (!scopeCountries.length) throw new Error("Unknown language");
-        scopeLanguages = [tlang];
-        scopeLabel = `lang:${tlang}`;
-      }
-      const runLabel = scopeLabel ? `${scopeLabel}${scope === "all" ? ", all" : ""}` : scope === "all" ? "all" : null;
-      await runJob(`translate everything${runLabel ? ` (${runLabel})` : ""}`, "titles", scopeLabel, requestedBy, async (job) => {
-        const { translateEverything } = await import("@/lib/translateAll");
-        const lines: string[] = [];
-        const r = await translateEverything({
-          max: scope === "all" ? undefined : max,
-          all: scope === "all",
-          countries: scopeCountries,
-          languages: scopeLanguages,
-          shouldStop: job.cancelled,
-          log: (line) => {
-            lines.push(line);
-            if (lines.length > 40) lines.shift();
-            console.log(`[translate-all] ${line}`);
-            job.progress(line);
-          },
-        });
-        return JSON.stringify(r, null, 2) + (lines.length ? `\n${lines.join("\n")}` : "");
+    case "tr-pair-test": {
+      // On-demand translation diagnostic: run a REAL inference test for one
+      // language pair (following its actual direct/pivot route). Replaces the
+      // old catalogue-wide "translate everything" bulk job — the catalogue is
+      // translated on demand when visitors browse, never pre-translated.
+      const from = String(formData.get("from") || "").trim().toLowerCase().slice(0, 5);
+      const to = String(formData.get("to") || "").trim().toLowerCase().slice(0, 5);
+      if (!/^[a-z]{2,3}$/.test(from) || !/^[a-z]{2,3}$/.test(to)) throw new Error("Invalid language pair");
+      await runJob(`translation test ${from}→${to}`, "tr-pair-test", `${from}>${to}`, requestedBy, async () => {
+        const { testTranslationPair } = await import("@/lib/trdiag");
+        const r = await testTranslationPair(from, to);
+        return JSON.stringify(r, null, 2);
       });
       break;
     }
@@ -155,11 +132,6 @@ async function runAdminJob(formData: FormData) {
     case "images":
       await runJob("archive images", "images", null, requestedBy, async (job) =>
         JSON.stringify(await fetchImages({ maxPerRun: max ?? 400, shouldStop: job.cancelled, onProgress: job.progress })),
-      );
-      break;
-    case "reconcile":
-      await runJob("translation double-check", "reconcile", null, requestedBy, async (job) =>
-        JSON.stringify(await reconcileTranslations({ limit: max, shouldStop: job.cancelled, onProgress: job.progress })),
       );
       break;
     case "parkprice": {

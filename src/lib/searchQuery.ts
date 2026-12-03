@@ -10,7 +10,7 @@ import { SYNONYMS, CATEGORY_WORDS } from "./searchSynonyms";
 // searchable fields, so synonym expansion stays inside its own term and
 // cannot turn the whole query into a broad OR.
 
-export type TermKind = "text" | "voltage" | "brand" | "phrase";
+export type TermKind = "text" | "voltage" | "measurement" | "brand" | "phrase";
 
 export type SearchTerm = {
   raw: string;
@@ -214,6 +214,76 @@ function voltageVariants(value: string): string[] {
   return [...out].slice(0, MAX_VARIANTS);
 }
 
+// ---------- unit-aware measurement normalization -------------------------------
+
+// "4Ah"↔"4000mAh" and "1.5kW"↔"1500W" must find the same products without
+// touching the stored display values. Both directions are expanded, so a
+// catalogue written either way matches. Identifiers/model numbers are not
+// affected: only values directly followed by the unit token are converted.
+const CAPACITY_RE = /(\d+(?:[.,]\d+)?)\s*(?:mah|ah)\b/gi;
+const POWER_RE = /(\d+(?:[.,]\d+)?)\s*(?:kw|w)\b/gi;
+
+function decimalsOf(v: string): number {
+  const i = v.indexOf(".");
+  return i === -1 ? 0 : v.length - i - 1;
+}
+
+function capacityVariants(match: string): string[] {
+  const isMah = /mah/i.test(match);
+  const num = match.replace(/\s*(?:mah|ah)/i, "").trim().replace(",", ".");
+  const c = num.includes(",") ? num : num.replace(".", ",");
+  const out = new Set<string>(
+    isMah
+      ? [`${num}mah`, `${num} mah`, `${c}mah`, `${c} mah`]
+      : [`${num}ah`, `${num} ah`, `${c}ah`, `${c} ah`],
+  );
+  const amp = isMah ? Number(num) / 1000 : Number(num);
+  if (Number.isFinite(amp) && amp > 0) {
+    const mah = Math.round(amp * 1000);
+    if (Number.isInteger(mah)) {
+      if (!isMah) {
+        out.add(`${mah}mah`);
+        out.add(`${mah} mah`);
+      }
+      const roundA = String(amp).replace(/\.?0+$/, "");
+      if (roundA !== num) {
+        out.add(`${roundA}ah`);
+        out.add(`${roundA} ah`);
+      }
+    }
+  }
+  return [...out].slice(0, MAX_VARIANTS);
+}
+
+function powerVariants(match: string): string[] {
+  const isKw = /kw/i.test(match);
+  const num = match.replace(/\s*(?:kw|w)/i, "").trim().replace(",", ".");
+  const c = num.includes(",") ? num : num.replace(".", ",");
+  const out = new Set<string>(
+    isKw
+      ? [`${num}kw`, `${num} kw`, `${c}kw`, `${c} kw`]
+      : [`${num}w`, `${num} w`, `${c}w`, `${c} w`],
+  );
+  const watts = isKw ? Number(num) * 1000 : Number(num);
+  if (Number.isFinite(watts) && watts > 0 && Number.isInteger(watts)) {
+    if (!isKw) {
+      const kw = watts / 1000;
+      if (kw > 0.1) {
+        const roundKw = kw.toFixed(Math.max(decimalsOf(String(kw)), 1)).replace(/\.?0+$/, "");
+        out.add(`${roundKw}kw`);
+        out.add(`${roundKw} kw`);
+        const cKw = roundKw.replace(".", ",");
+        out.add(`${cKw}kw`);
+        out.add(`${cKw} kw`);
+      }
+    } else {
+      out.add(`${watts}w`);
+      out.add(`${watts} w`);
+    }
+  }
+  return [...out].slice(0, MAX_VARIANTS);
+}
+
 // ---------- parsing -----------------------------------------------------------
 
 // Legacy free-text tokenization (kept for compatibility; new code should
@@ -274,6 +344,21 @@ export function parseQuery(q: string | undefined | null): ParsedQuery {
   rest = rest.replace(VOLTAGE_RE, (_, num: string) => {
     if (terms.length + phrases.length < MAX_TERMS) {
       terms.push({ raw: `${num.replace(",", ".")}v`, kind: "voltage", variants: voltageVariants(num) });
+    }
+    return " ";
+  });
+
+  // 4b. capacities (Ah/mAh) and power (kW/W) → unit-normalized measurement
+  //     terms, so "4Ah battery" and "4000mAh battery" find the same products
+  rest = rest.replace(CAPACITY_RE, (m: string) => {
+    if (terms.length + phrases.length < MAX_TERMS) {
+      terms.push({ raw: normalizeTerm(m), kind: "measurement", variants: capacityVariants(m) });
+    }
+    return " ";
+  });
+  rest = rest.replace(POWER_RE, (m: string) => {
+    if (terms.length + phrases.length < MAX_TERMS) {
+      terms.push({ raw: normalizeTerm(m), kind: "measurement", variants: powerVariants(m) });
     }
     return " ";
   });

@@ -97,6 +97,11 @@ async function getRegistry() {
   }
 }
 
+function splitPair(pair) {
+  const idx = pair.indexOf("-");
+  return idx > 0 ? [pair.slice(0, idx), pair.slice(idx + 1)] : [null, null];
+}
+
 // Why a lazy load for this pair cannot (or need not) start right now, or null
 // when a load should proceed. Fast checks first; the registry probe only costs
 // a request once cached, so doomed pairs (unknown language, full) are answered
@@ -108,10 +113,10 @@ async function lazyBlockedReason(pair) {
   if (state.pairs.size >= MAX_PAIRS) {
     return `resident pair limit reached (TRANSLATION_MAX_PAIRS=${MAX_PAIRS})`;
   }
-  const from = pair.split("-")[0];
+  const [from, to] = splitPair(pair);
   const registry = await getRegistry();
   if (!registry) return null; // cannot tell — let the background attempt retry
-  return pickModel(registry, from, TARGET) ? null : "no model for this pair in the Mozilla registry";
+  return pickModel(registry, from, to) ? null : "no model for this pair in the Mozilla registry";
 }
 
 // Kick off a background load for one pair; serialized through lazyChain so
@@ -119,7 +124,7 @@ async function lazyBlockedReason(pair) {
 function startLazyPair(pair, log) {
   if (lazyInFlight.has(pair)) return;
   lazyInFlight.add(pair);
-  const from = pair.split("-")[0];
+  const [from, to] = splitPair(pair);
   lazyChain = lazyChain
     .then(async () => {
       if (state.pairs.has(pair)) return;
@@ -128,7 +133,7 @@ function startLazyPair(pair, log) {
         lazyFailed.set(pair, { at: Date.now(), reason: `Mozilla registry unreachable (${registryError})` });
         return;
       }
-      const registryModel = pickModel(registry, from, TARGET);
+      const registryModel = pickModel(registry, from, to);
       if (!registryModel) {
         lazyFailed.set(pair, { at: Date.now(), reason: "no model for this pair in the Mozilla registry" });
         return;
@@ -143,7 +148,7 @@ function startLazyPair(pair, log) {
       if (manifestUsable(dir, registryModel)) {
         info = JSON.parse(fs.readFileSync(manifestPath(dir), "utf8"));
       } else {
-        const modelVersion = await downloadPair(from, TARGET, registry, registryModel, log);
+        const modelVersion = await downloadPair(from, to, registry, registryModel, log);
         info = { modelVersion, architecture: registryModel.architecture, releaseStatus: registryModel.releaseStatus };
       }
       registerPair(pair, info, log);
@@ -375,9 +380,10 @@ function spawnWorker(pair, log) {
 }
 
 function registerPair(pair, info, log) {
+  const [from, to] = splitPair(pair);
   state.pairs.set(pair, {
-    from: pair.split("-")[0],
-    to: TARGET,
+    from,
+    to,
     modelVersion: info.modelVersion,
     architecture: info.architecture,
     releaseStatus: info.releaseStatus,
@@ -625,8 +631,10 @@ const httpServer = http.createServer(async (req, res) => {
       if (!entry) {
         // pairs outside TRANSLATION_LANGS load on demand: start the background
         // download and answer transiently — the app's retry schedule picks the
-        // pair up once the model is resident
-        if (!LAZY_LOAD || to !== TARGET) {
+        // pair up once the model is resident. Any directional pair the Mozilla
+        // registry offers can be loaded this way (visitor-selected UI targets
+        // are not limited to the configured default target).
+        if (!LAZY_LOAD) {
           return send(res, 404, {
             error: { code: "unsupported_pair", message: `no model loaded for ${from}-${to}` },
           });

@@ -189,3 +189,16 @@ export async function fetchLeafletsAction() {
   await fetchLeaflets();
   revalidatePath("/archive");
 }
+
+// Website language selection (Lidlr UI language) — independent of the Lidl
+// country being browsed and of the email-language preference. Validates the
+// language against the supported allowlist and the return path as a
+// same-origin relative URL (no open redirect), then persists the choice.
+export async function setLanguage(formData: FormData) {
+  const lang = String(formData.get("lang") || "").trim();
+  const path = String(formData.get("path") || "/").trim();
+  const safePath = path.startsWith("/") && !path.startsWith("//") ? path : "/";
+  const { saveLocale } = await import("@/lib/i18n/locale");
+  await saveLocale(lang);
+  redirect(safePath);
+}

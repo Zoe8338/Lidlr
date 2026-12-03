@@ -7,6 +7,8 @@ import path from "node:path";
 import { prisma } from "./db";
 import { emailConfigured } from "./mail";
 import { translationEnabled, serviceUrl, serviceLanguages } from "./translate";
+import { translationRoute, localeToLang } from "./langs";
+import { COUNTRIES } from "./lidl/catalog";
 import { readJobStatus, JOB_STALE_MS } from "./jobs";
 
 export type HealthState = "ok" | "warn" | "fail" | "unknown";
@@ -129,27 +131,41 @@ async function translateCheck(): Promise<HealthCheck> {
   }
   const base = serviceUrl();
   // The languages endpoint aggregates /health + /v1/languages from the
-  // sidecar: it distinguishes service availability (port answers) from model
-  // readiness (required pairs actually loaded), and reports unavailable
-  // pairs instead of guessing.
+  // sidecar. Health is pair-aware: models lazy-load per directional pair on
+  // first use, so an unresident pair is normal, not a failure. Only the
+  // routes storefront languages actually need (xx→en, or an English pivot)
+  // are required to be available in the registry.
   const info = await serviceLanguages(true);
   if (!info) {
     return { key: "translate", label, state: "fail", detail: `${base} unreachable — is the lidlr-translate container up?` };
   }
   const phase = info.phase;
   const ready = info.pairs.filter((p) => p.ready);
-  const missing = info.pairs.filter((p) => !p.ready).map((p) => `${p.from}-${p.to}`);
-  if (!info.pairs.length) {
-    return { key: "translate", label, state: "fail", detail: `service answers but no language pair is loaded (phase: ${phase ?? "unknown"})` };
-  }
+  const known = new Set(info.pairs.map((p) => `${p.from}>${p.to}`));
   if (phase && phase !== "ready") {
-    return { key: "translate", label, state: "warn", detail: `service ${phase} — models loading/downloading, ${ready.length} pair(s) ready so far` };
+    return { key: "translate", label, state: "warn", detail: `service ${phase} — ${ready.length} pair(s) ready so far, others load on demand` };
   }
-  if (missing.length) {
-    return { key: "translate", label, state: "warn", detail: `required language pair(s) unavailable: ${missing.join(", ")}` };
+  if (!ready.length) {
+    return { key: "translate", label, state: "warn", detail: "service answers but no pair is resident yet — pairs load on first use" };
+  }
+  const sourceLangs = [...new Set(COUNTRIES.filter((c) => c.enabled).map((c) => localeToLang(c.locale)))];
+  const broken: string[] = [];
+  for (const from of sourceLangs) {
+    const route = translationRoute(from, "en");
+    if (route.type === "none") {
+      broken.push(`${from}>en (no route)`);
+      continue;
+    }
+    const legs = route.type === "direct" ? route.legs : [[route.legs[0], route.legs[1]], [route.legs[2], route.legs[3]]].map((l) => l.join(">"));
+    for (const leg of legs) {
+      if (!known.has(leg)) broken.push(leg);
+    }
+  }
+  if (broken.length) {
+    return { key: "translate", label, state: "warn", detail: `degraded — route leg(s) missing from the model registry: ${[...new Set(broken)].join(", ")}` };
   }
   const engine = `${info.engine} ${info.engineVersion}`;
-  return { key: "translate", label, state: "ok", detail: `fully operational — ${engine}, ${ready.length} pair(s) ready` };
+  return { key: "translate", label, state: "ok", detail: `operational — ${engine}, ${ready.length} pair(s) ready, others lazy-load on demand` };
 }
 
 async function mailCheck(): Promise<HealthCheck> {
