@@ -101,6 +101,7 @@ export default async function ProductPage({ params }: { params: Promise<{ erp: s
       label: fmtDate(a.capturedAt),
       cc: a.countryCode,
       countryLabel: countryNames.get(a.countryCode) ?? a.countryCode,
+      capturedAt: a.capturedAt.toISOString(),
     });
     archivesByCountry.set(a.countryCode, list);
   }

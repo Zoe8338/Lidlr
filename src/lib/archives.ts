@@ -9,11 +9,15 @@ import { browserCaptureEnabled, captureRenderedPage } from "./archiveBrowser.ts"
 import {
   ARCHIVE_HOST_SUFFIXES,
   ARCHIVE_MAX_HTML_BYTES,
+  archiveBackoffMs,
   archiveRelPath,
+  canonicalizeUrl,
   contentSha256,
+  extractArchiveLinks,
   extractImageUrls,
   extractPageTitle,
   extractStylesheetLinks,
+  hostAllowed,
   isMeaningfulCapture,
   isSafeArchiveRelPath,
   safeErp,
@@ -40,13 +44,27 @@ import {
 // served with a sandboxing CSP — see src/app/api/archives/[id]/page/route.ts.
 
 const FETCH_TIMEOUT_MS = 45_000;
-// Hard per-product ceiling so capture runs cannot exhaust the disk; old
-// snapshots are never auto-deleted, the cap only refuses new ones.
-export const MAX_SNAPSHOTS_PER_PRODUCT = 100;
+// Hard per-URL ceiling so capture runs cannot exhaust the disk; old snapshots
+// are never auto-deleted, the cap only refuses new ones. Configurable via
+// ARCHIVE_MAX_SNAPSHOTS (10–1000).
+export const MAX_SNAPSHOTS_PER_URL = Math.max(
+  10,
+  Math.min(Number(process.env.ARCHIVE_MAX_SNAPSHOTS || 100), 1000),
+);
 
 const USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
-// polite pacing between successive page captures in a bulk/crawl pass
+// polite pacing between capture chunks in a bulk/crawl pass
 const ARCHIVE_DELAY_MS = Math.max(0, Number(process.env.ARCHIVE_DELAY_MS || 1000));
+// small worker pool for archive crawls — controlled concurrency, never a
+// request storm against Lidl (headless-browser captures serialize inside
+// archiveBrowser.ts anyway)
+const ARCHIVE_CONCURRENCY = Math.max(1, Math.min(Number(process.env.ARCHIVE_CONCURRENCY || 2), 6));
+// one archival crawl processes at least this many pages by default; the hard
+// ceiling only exists to keep a fat-fingered admin input bounded
+export const DEFAULT_ARCHIVE_CRAWL = Math.max(1, Number(process.env.ARCHIVE_CRAWL_PAGES || 2000));
+export const HARD_MAX_ARCHIVE_CRAWL = 50_000;
+// links discovered from archived pages queued per capture
+const DISCOVER_LINKS_PER_PAGE = 12;
 // ARCHIVE_INTERACTIVE=1 keeps the page's own scripts in the stored snapshot so
 // the archived page renders/hydrates like the live one (working gallery). It
 // only ever runs in a double-sandboxed opaque origin (no cookies, no forms,
@@ -54,18 +72,146 @@ const ARCHIVE_DELAY_MS = Math.max(0, Number(process.env.ARCHIVE_DELAY_MS || 1000
 // signing in through an archive is impossible. Default off = fully static.
 const INTERACTIVE = process.env.ARCHIVE_INTERACTIVE === "1";
 // product images are inlined as data URIs so they survive Lidl deleting the
-// CDN files (gallery screenshots of the past stay complete)
-const INLINE_IMG_MAX = 20;
-const INLINE_IMG_MAX_BYTES = 1_500_000;
-const INLINE_IMG_MAX_TOTAL = 10 * 1024 * 1024;
+// CDN files (gallery screenshots of the past stay complete). Generous caps:
+// enough for a fully illustrated product page, still bounded storage.
+const INLINE_IMG_MAX = 48;
+const INLINE_IMG_MAX_BYTES = 3_000_000;
+const INLINE_IMG_MAX_TOTAL = 24 * 1024 * 1024;
 const INLINE_IMG_TIMEOUT_MS = 20_000;
+// fonts/icons/background images referenced by inlined CSS get the same
+// treatment so the archived page is self-contained
+const CSS_ASSET_MAX = 30;
+const CSS_ASSET_MAX_BYTES = 1_500_000;
+const CSS_ASSET_MAX_TOTAL = 8 * 1024 * 1024;
+const CSS_ASSET_TIMEOUT_MS = 15_000;
 
 export type CaptureResult = {
   ok: boolean;
   archiveId: string | null;
   duplicate: boolean;
   error: string | null;
+  notFound: boolean;
 };
+
+// ---- Canonical URL registry (ArchivedUrl) ----
+
+// One registry row per Lidl URL identity. Existing rows keep their kind/
+// source; only missing rows are created. Never throws — archival queueing
+// must never break product ingestion or a running capture pass.
+export async function ensureArchivedUrl(opts: {
+  url: string;
+  erpNumber?: string | null;
+  countryCode?: string | null;
+  kind?: string;
+  source?: string;
+}): Promise<{ id: string; isNew: boolean; notFound: boolean } | null> {
+  const canonical = canonicalizeUrl(opts.url);
+  if (!canonical) return null;
+  try {
+    const existing = await prisma.archivedUrl.findUnique({ where: { url: canonical } });
+    if (existing) return { id: existing.id, isNew: false, notFound: existing.notFound };
+    const host = (() => {
+      try {
+        return new URL(canonical).hostname;
+      } catch {
+        return "";
+      }
+    })();
+    const created = await prisma.archivedUrl.create({
+      data: {
+        id: randomUUID(),
+        url: canonical,
+        host,
+        kind: opts.kind ?? "product",
+        source: opts.source ?? "crawl",
+        countryCode: opts.countryCode ?? null,
+        erpNumber: opts.erpNumber ?? null,
+      },
+    });
+    return { id: created.id, isNew: true, notFound: false };
+  } catch {
+    try {
+      const existing = await prisma.archivedUrl.findUnique({ where: { url: canonical } });
+      return existing ? { id: existing.id, isNew: false, notFound: existing.notFound } : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+function ccFromHost(host: string): string | null {
+  if (/\.lidl\.co\.uk$/i.test(host)) return "GB";
+  const m = host.match(/\.lidl\.([a-z]{2})(\.|$)/i);
+  if (m) return m[1].toUpperCase();
+  return null;
+}
+
+// Keeps the registry in sync with the Listing table (every store-page URL
+// becomes an ArchivedUrl row) and links snapshots created before the registry
+// existed. Throttled per process; everything is best-effort.
+const gReconcile = globalThis as unknown as { __lidlrArchiveReconcile?: number };
+export async function reconcileArchivedUrls(): Promise<void> {
+  if (Date.now() - (gReconcile.__lidlrArchiveReconcile ?? 0) < 10 * 60_000) return;
+  gReconcile.__lidlrArchiveReconcile = Date.now();
+  try {
+    let cursor = 0;
+    for (;;) {
+      const listings = await prisma.listing.findMany({
+        where: { url: { not: null }, id: { gt: cursor } },
+        select: { id: true, url: true, countryCode: true, erpNumber: true },
+        orderBy: { id: "asc" },
+        take: 2000,
+      });
+      if (!listings.length) break;
+      cursor = listings[listings.length - 1].id;
+      const seen = new Set<string>();
+      const rows = [];
+      for (const l of listings) {
+        const canonical = canonicalizeUrl(l.url!);
+        if (!canonical || seen.has(canonical)) continue;
+        seen.add(canonical);
+        rows.push({
+          id: randomUUID(),
+          url: canonical,
+          host: new URL(canonical).hostname,
+          kind: "product",
+          source: "crawl",
+          countryCode: l.countryCode,
+          erpNumber: l.erpNumber,
+        });
+      }
+      for (let i = 0; i < rows.length; i += 500) {
+        const batch = rows.slice(i, i + 500);
+        // createMany's skipDuplicates is unsupported on SQLite — filter
+        // against existing URLs first instead
+        const have = new Set(
+          (
+            await prisma.archivedUrl.findMany({
+              where: { url: { in: batch.map((r) => r.url) } },
+              select: { url: true },
+            })
+          ).map((r) => r.url),
+        );
+        const fresh = batch.filter((r) => !have.has(r.url));
+        if (fresh.length) await prisma.archivedUrl.createMany({ data: fresh });
+      }
+    }
+    // link legacy snapshots (created before the registry) to URL rows
+    const legacy = await prisma.pageArchive.findMany({
+      where: { urlId: null, status: "success" },
+      select: { id: true, url: true },
+      take: 2000,
+    });
+    for (const a of legacy) {
+      const canonical = canonicalizeUrl(a.url);
+      if (!canonical) continue;
+      const u = await ensureArchivedUrl({ url: canonical });
+      if (u) await prisma.pageArchive.update({ where: { id: a.id }, data: { urlId: u.id } }).catch(() => null);
+    }
+  } catch {
+    // reconcile is best-effort
+  }
+}
 
 function dataDir(): string {
   return path.resolve(process.env.DATA_DIR || "data");
@@ -80,21 +226,30 @@ function archivesRoot(): string {
 const g = globalThis as unknown as { __lidlrArchiveLocks?: Set<string> };
 const locks: Set<string> = (g.__lidlrArchiveLocks ??= new Set());
 
-// Captures one product page. Never throws for capture problems — failures are
-// recorded as a status="failed" row (diagnostics only, never served) and
-// returned as a result. Throws only for caller mistakes (unknown product,
-// invalid input) so admin actions can show them.
+// Captures one Lidl page (product or discovered non-product page). Never
+// throws for capture problems — failures are recorded as a status="failed"
+// row (diagnostics only, never served) plus registry bookkeeping on the URL
+// (known 404s are flagged so ordinary passes skip them; temporary failures
+// increment a retry counter with backoff). Throws only for caller mistakes
+// (unknown product for product captures, invalid input) so admin actions can
+// show them.
 export async function captureArchive(opts: {
-  erp: string;
+  erp?: string | null;
   url: string;
   countryCode: string;
+  // explicit retries (admin "retry capture") may re-check known 404 URLs;
+  // ordinary crawl passes never set this
+  force?: boolean;
   onProgress?: (line: string) => void;
 }): Promise<CaptureResult> {
-  const { erp, onProgress } = opts;
+  const erp = opts.erp ?? null;
+  const onProgress = opts.onProgress;
   const progress = (line: string) => onProgress?.(line);
 
-  const product = await prisma.product.findUnique({ where: { erpNumber: erp }, select: { erpNumber: true } });
-  if (!product) throw new Error("Unknown product");
+  if (erp) {
+    const product = await prisma.product.findUnique({ where: { erpNumber: erp }, select: { erpNumber: true } });
+    if (!product) throw new Error("Unknown product");
+  }
 
   let url: URL;
   try {
@@ -105,14 +260,28 @@ export async function captureArchive(opts: {
   const cc = opts.countryCode.toUpperCase();
   if (!/^[A-Z]{2}$/.test(cc)) throw new Error("Invalid country code");
 
-  if (locks.has(erp)) {
-    return { ok: false, archiveId: null, duplicate: false, error: "A capture for this product is already running" };
+  const urlRow = await ensureArchivedUrl({
+    url: url.toString(),
+    erpNumber: erp,
+    countryCode: cc,
+    kind: erp ? "product" : "info",
+  });
+  const lockKey = urlRow?.id ?? erp ?? url.toString();
+  if (locks.has(lockKey)) {
+    return { ok: false, archiveId: null, duplicate: false, error: "A capture for this page is already running", notFound: false };
   }
-  locks.add(erp);
+  locks.add(lockKey);
   try {
-    const existing = await prisma.pageArchive.count({ where: { erpNumber: erp, status: "success" } });
-    if (existing >= MAX_SNAPSHOTS_PER_PRODUCT) {
-      throw new Error(`This product already has ${MAX_SNAPSHOTS_PER_PRODUCT} archived snapshots`);
+    if (urlRow?.notFound && !opts.force) {
+      return { ok: false, archiveId: null, duplicate: false, error: "URL previously returned 404", notFound: true };
+    }
+    const existing = await prisma.pageArchive.count({
+      where: urlRow
+        ? { urlId: urlRow.id, status: "success" }
+        : { erpNumber: erp ?? undefined, status: "success" },
+    });
+    if (existing >= MAX_SNAPSHOTS_PER_URL) {
+      throw new Error(`This page already has ${MAX_SNAPSHOTS_PER_URL} archived snapshots`);
     }
 
     progress(`Fetching ${url.host}${url.pathname}`);
@@ -120,6 +289,7 @@ export async function captureArchive(opts: {
     let finalUrl: string;
     let screenshot: Buffer | null = null;
     let rendered = false;
+    let httpStatus: number | null = null;
     try {
       // 1:1 capture: render the page in headless chromium when available —
       // the gallery/images are built by JavaScript and invisible to a plain
@@ -130,6 +300,7 @@ export async function captureArchive(opts: {
         finalUrl = renderedCapture.finalUrl;
         screenshot = renderedCapture.screenshot;
         rendered = true;
+        httpStatus = renderedCapture.status;
         progress("Captured rendered page (headless browser)");
       } else {
         const res = await safeFetch(url.toString(), {
@@ -146,40 +317,62 @@ export async function captureArchive(opts: {
       }
     } catch (err) {
       const msg = err instanceof SafeFetchError ? err.message : "Could not reach the URL";
+      await recordUrlFailure(urlRow, msg);
       await recordFailure({ erp, cc, url: url.toString(), error: msg });
       progress(`Capture failed: ${msg}`);
-      return { ok: false, archiveId: null, duplicate: false, error: msg };
+      return { ok: false, archiveId: null, duplicate: false, error: msg, notFound: isNotFoundStatus(msg) };
+    }
+
+    if (httpStatus === 404 || httpStatus === 410) {
+      const msg = `HTTP ${httpStatus} — page does not exist`;
+      await recordUrlFailure(urlRow, msg);
+      await recordFailure({ erp, cc, url: url.toString(), error: msg });
+      progress(`Capture failed: ${msg}`);
+      return { ok: false, archiveId: null, duplicate: false, error: msg, notFound: true };
     }
 
     const meaningful = isMeaningfulCapture(html);
     if (!meaningful.ok) {
+      await recordUrlFailure(urlRow, meaningful.reason ?? "Empty capture");
       await recordFailure({ erp, cc, url: url.toString(), error: meaningful.reason ?? "Empty capture" });
       progress(`Capture failed: ${meaningful.reason}`);
-      return { ok: false, archiveId: null, duplicate: false, error: meaningful.reason };
+      return { ok: false, archiveId: null, duplicate: false, error: meaningful.reason, notFound: false };
     }
 
     let clean = sanitizeArchivedHtml(html, finalUrl, { keepScripts: INTERACTIVE });
-    // inline the page's own stylesheets so the archived page keeps the
-    // original look even after Lidl removes the CSS from their CDN
+    // inline the page's own stylesheets (and the fonts/icons/background
+    // images they reference) so the archived page keeps the original look
+    // even after Lidl removes the CSS from their CDN
     clean = await inlineStylesheets(clean, finalUrl, progress);
+    clean = await inlineCssAssets(clean, finalUrl, progress);
     // inline the product images (data URIs) so the archived page stays
     // complete even after Lidl deletes them from the CDN
     clean = await inlineImages(clean, finalUrl, progress);
     const sha = contentSha256(clean);
 
-    // Identical content already archived for this country: keep the older
+    // Identical content already archived for this URL: keep the older
     // snapshot, nothing new is stored.
     const dupe = await prisma.pageArchive.findFirst({
-      where: { erpNumber: erp, countryCode: cc, status: "success", sha256: sha },
+      where: {
+        status: "success",
+        sha256: sha,
+        ...(urlRow ? { urlId: urlRow.id } : { erpNumber: erp ?? undefined, countryCode: cc }),
+      },
       select: { id: true, capturedAt: true },
     });
     if (dupe) {
+      await prisma.archivedUrl
+        .update({
+          where: { id: urlRow!.id },
+          data: { lastAttemptAt: new Date(), lastSuccessAt: new Date(), lastError: null, failCount: 0 },
+        })
+        .catch(() => null);
       progress("Identical snapshot already archived");
-      return { ok: true, archiveId: dupe.id, duplicate: true, error: null };
+      return { ok: true, archiveId: dupe.id, duplicate: true, error: null, notFound: false };
     }
 
     const id = randomUUID();
-    const rel = archiveRelPath(erp, id);
+    const rel = archiveRelPath(erp ?? "unknown", id);
     const file = path.join(dataDir(), rel);
     mkdirSync(path.dirname(file), { recursive: true });
     const gz = gzipSync(Buffer.from(clean, "utf8"));
@@ -188,7 +381,7 @@ export async function captureArchive(opts: {
     let screenshotPath: string | null = null;
     if (screenshot && screenshot.length) {
       try {
-        const relShot = `archives/${safeErp(erp)}/${id}/screenshot.jpg`;
+        const relShot = `archives/${safeErp(erp ?? "unknown")}/${id}/screenshot.jpg`;
         writeFileSync(path.join(dataDir(), relShot), screenshot);
         screenshotPath = relShot;
       } catch {
@@ -201,6 +394,7 @@ export async function captureArchive(opts: {
       data: {
         id,
         erpNumber: erp,
+        urlId: urlRow?.id,
         countryCode: cc,
         url: url.toString().slice(0, 2000),
         finalUrl: finalUrl.slice(0, 2000),
@@ -213,10 +407,50 @@ export async function captureArchive(opts: {
         rendered,
       },
     });
+    if (urlRow) {
+      await prisma.archivedUrl
+        .update({
+          where: { id: urlRow.id },
+          data: { lastAttemptAt: new Date(), lastSuccessAt: new Date(), lastError: null, failCount: 0, notFound: false },
+        })
+        .catch(() => null);
+    }
     progress(`Archived (${(gz.length / 1024).toFixed(0)} kB${screenshotPath ? ", screenshot saved" : ""})`);
-    return { ok: true, archiveId: id, duplicate: false, error: null };
+    // discovery: queue allowlisted Lidl pages linked from this one (never
+    // blocks or fails the capture itself)
+    try {
+      const discovered = await discoverLinkedUrls(clean, finalUrl);
+      if (discovered) progress(`Discovered ${discovered} new Lidl page${discovered === 1 ? "" : "s"} from links`);
+    } catch {
+      // discovery is best-effort
+    }
+    return { ok: true, archiveId: id, duplicate: false, error: null, notFound: false };
   } finally {
-    locks.delete(erp);
+    locks.delete(lockKey);
+  }
+}
+
+function isNotFoundStatus(msg: string): boolean {
+  return /\bHTTP (404|410)\b/.test(msg);
+}
+
+async function recordUrlFailure(
+  urlRow: { id: string } | null,
+  msg: string,
+): Promise<void> {
+  if (!urlRow) return;
+  const notFound = isNotFoundStatus(msg);
+  try {
+    await prisma.archivedUrl.update({
+      where: { id: urlRow.id },
+      data: {
+        lastAttemptAt: new Date(),
+        lastError: msg.slice(0, 500),
+        ...(notFound ? { notFound: true } : { failCount: { increment: 1 } }),
+      },
+    });
+  } catch {
+    // diagnostics only
   }
 }
 
@@ -263,7 +497,7 @@ export async function inlineStylesheets(
   return out;
 }
 
-async function recordFailure(opts: { erp: string; cc: string; url: string; error: string }): Promise<void> {
+async function recordFailure(opts: { erp: string | null; cc: string; url: string; error: string }): Promise<void> {
   try {
     await prisma.pageArchive.create({
       data: {
@@ -280,16 +514,119 @@ async function recordFailure(opts: { erp: string; cc: string; url: string; error
   }
 }
 
-// Archive pass for a batch of (product, country) pairs, used by the admin
-// bulk job AND by the crawler (a bounded number of pages per country per
-// crawl, so the whole catalog drains over a few daily runs without hammering
-// Lidl). Every Lidl shop a product is listed in gets its own snapshot — the
-// per-country storefronts differ in language, price and availability.
-// Selection: tracked products first (their owners most likely want the
-// snapshot), then most recently seen. Only (product, country) pairs without a
-// recent successful snapshot are fetched — with ARCHIVE_REARCHIVE_DAYS > 0,
-// pairs whose newest snapshot is older than that window are re-snapshotted
-// for historical versions.
+// Archive crawl over the canonical URL registry. PRIORITY: pages that have
+// NEVER been archived successfully first (known 404s are excluded entirely;
+// temporary failures only come back after their backoff window), and only
+// then previously-archived URLs older than the re-archive window get fresh
+// historical snapshots. Runs a small worker pool (ARCHIVE_CONCURRENCY, 2 by
+// default) with polite pacing, re-queries the work list in batches so it can
+// resume after interruption without duplicate work, and processes at least
+// 2,000 pages per run by default (ARCHIVE_CRAWL_PAGES).
+export async function archiveUrlCrawl(
+  opts: {
+    max?: number;
+    countries?: string[];
+    rearchiveDays?: number;
+    shouldStop?: () => boolean;
+    onProgress?: (line: string) => void;
+  } = {},
+): Promise<{ processed: number; captured: number; duplicates: number; failed: number; notFound: number; recrawled: number }> {
+  const budget = Math.max(1, Math.min(Math.floor(opts.max ?? DEFAULT_ARCHIVE_CRAWL), HARD_MAX_ARCHIVE_CRAWL));
+  const wanted = opts.countries?.map((c) => c.toUpperCase()).filter((c) => /^[A-Z]{2}$/.test(c));
+  const rearchiveDays = opts.rearchiveDays ?? Number(process.env.ARCHIVE_REARCHIVE_DAYS || 0);
+  const progress = opts.onProgress;
+  const summary = { processed: 0, captured: 0, duplicates: 0, failed: 0, notFound: 0, recrawled: 0 };
+  let budgetLeft = budget;
+  const stop = () => opts.shouldStop?.() ?? false;
+
+  const fetchBatch = async (mode: "new" | "recrawl", take: number) => {
+    const now = Date.now();
+    // never fetch a URL before even the minimum backoff window has passed
+    const backoffFloor = new Date(now - 5 * 60_000);
+    if (mode === "new") {
+      return prisma.archivedUrl.findMany({
+        where: {
+          notFound: false,
+          lastSuccessAt: null,
+          OR: [{ lastAttemptAt: null }, { lastAttemptAt: { lt: backoffFloor } }],
+          ...(wanted?.length ? { countryCode: { in: wanted } } : {}),
+        },
+        orderBy: [{ lastAttemptAt: "asc" }, { addedAt: "asc" }],
+        take,
+      });
+    }
+    return prisma.archivedUrl.findMany({
+      where: {
+        notFound: false,
+        lastSuccessAt: { not: null, lt: new Date(now - rearchiveDays * 86_400_000) },
+        OR: [{ lastAttemptAt: null }, { lastAttemptAt: { lt: backoffFloor } }],
+        ...(wanted?.length ? { countryCode: { in: wanted } } : {}),
+      },
+      orderBy: { lastSuccessAt: "asc" },
+      take,
+    });
+  };
+
+  const processRow = async (
+    row: { url: string; erpNumber: string | null; countryCode: string | null; host: string },
+    recrawl: boolean,
+  ): Promise<void> => {
+    const cc = row.countryCode ?? ccFromHost(row.host) ?? "EU";
+    try {
+      const r = await captureArchive({
+        erp: row.erpNumber,
+        url: row.url,
+        countryCode: cc,
+        onProgress: progress,
+      });
+      summary.processed++;
+      if (r.ok) {
+        if (r.duplicate) {
+          summary.duplicates++;
+        } else {
+          summary.captured++;
+          if (recrawl) summary.recrawled++;
+        }
+      } else if (r.notFound) {
+        summary.notFound++;
+      } else {
+        summary.failed++;
+      }
+    } catch (err) {
+      // one bad row (snapshot cap reached, disallowed URL) must not kill the pass
+      summary.processed++;
+      summary.failed++;
+      progress?.(`${row.url}: ${err instanceof Error ? err.message : "capture failed"}`);
+    }
+  };
+
+  for (const mode of ["new", "recrawl"] as const) {
+    if (mode === "recrawl" && rearchiveDays <= 0) break;
+    while (budgetLeft > 0 && !stop()) {
+      let batch = await fetchBatch(mode, Math.min(400, budgetLeft * 2));
+      const now = Date.now();
+      batch = batch.filter((r) => !r.lastAttemptAt || r.lastAttemptAt.getTime() < now - archiveBackoffMs(r.failCount));
+      if (!batch.length) break;
+      for (let i = 0; i < batch.length && budgetLeft > 0 && !stop(); i += ARCHIVE_CONCURRENCY) {
+        const chunk = batch.slice(i, i + ARCHIVE_CONCURRENCY);
+        budgetLeft -= chunk.length;
+        await Promise.all(chunk.map((row) => processRow(row, mode === "recrawl")));
+        await new Promise((resolve) => setTimeout(resolve, ARCHIVE_DELAY_MS));
+        if (summary.processed && summary.processed % 50 < ARCHIVE_CONCURRENCY) {
+          progress?.(
+            `Archive crawl: ${summary.processed}/${budget - budgetLeft} of budget — ${summary.captured} captured, ` +
+              `${summary.notFound} not found, ${summary.failed} failed, ${summary.duplicates} unchanged`,
+          );
+        }
+      }
+    }
+  }
+  return summary;
+}
+
+// Backwards-compatible entry point used by the crawler and the admin bulk
+// action: reconciles the URL registry with the Listing table, then runs the
+// URL-priority crawl (never-archived first).
 export async function archiveProductPages(
   opts: {
     maxPerRun?: number;
@@ -297,95 +634,22 @@ export async function archiveProductPages(
     shouldStop?: () => boolean;
     onProgress?: (line: string) => void;
   } = {},
-): Promise<{ products: number; captured: number; duplicates: number; failed: number }> {
-  const max = Math.max(1, Math.min(opts.maxPerRun ?? 50, 500));
-  const wanted = opts.countries?.map((c) => c.toUpperCase());
-  const rearchiveDays = Number(process.env.ARCHIVE_REARCHIVE_DAYS || 0);
-  const recentCutoff = rearchiveDays > 0 ? new Date(Date.now() - rearchiveDays * 86_400_000) : null;
-
-  const rows = await prisma.product.findMany({
-    where: {
-      listings: {
-        some: { url: { not: null }, ...(wanted?.length ? { countryCode: { in: wanted } } : {}) },
-      },
-    },
-    select: {
-      erpNumber: true,
-      lastSeen: true,
-      trackings: { select: { id: true } },
-      listings: { select: { url: true, countryCode: true, id: true }, orderBy: { id: "asc" } },
-    },
-    orderBy: { lastSeen: "desc" },
-    take: max * 5,
+): Promise<{ products: number; captured: number; duplicates: number; failed: number; notFound: number }> {
+  await reconcileArchivedUrls();
+  const r = await archiveUrlCrawl({
+    max: opts.maxPerRun,
+    countries: opts.countries,
+    shouldStop: opts.shouldStop,
+    onProgress: opts.onProgress,
   });
-
-  // which (product, country) pairs are already covered by a recent snapshot
-  const covered = new Set<string>();
-  if (rows.length) {
-    const existing = await prisma.pageArchive.findMany({
-      where: {
-        erpNumber: { in: rows.map((r) => r.erpNumber) },
-        status: "success",
-        ...(wanted?.length ? { countryCode: { in: wanted } } : {}),
-      },
-      select: { erpNumber: true, countryCode: true, capturedAt: true },
-    });
-    for (const a of existing) {
-      if (recentCutoff && a.capturedAt < recentCutoff) continue;
-      covered.add(`${a.erpNumber}:${a.countryCode}`);
-    }
-  }
-
-  rows.sort((a, b) => Number(b.trackings.length > 0) - Number(a.trackings.length > 0));
-
-  let captured = 0;
-  let duplicates = 0;
-  let failed = 0;
-  let products = 0;
-  let budget = max;
-  outer: for (const row of rows) {
-    if (opts.shouldStop?.()) break;
-    let attempted = 0;
-    for (const listing of row.listings) {
-      if (budget <= 0 || opts.shouldStop?.()) break outer;
-      if (!listing.url) continue;
-      if (wanted?.length && !wanted.includes(listing.countryCode)) continue;
-      const key = `${row.erpNumber}:${listing.countryCode}`;
-      if (covered.has(key)) continue;
-      covered.add(key);
-      attempted++;
-      budget--;
-      try {
-        const r = await captureArchive({
-          erp: row.erpNumber,
-          url: listing.url,
-          countryCode: listing.countryCode,
-          onProgress: opts.onProgress,
-        });
-        if (r.ok) {
-          if (r.duplicate) duplicates++;
-          else captured++;
-        } else {
-          failed++;
-        }
-      } catch (err) {
-        // one bad pair (e.g. snapshot cap reached, disallowed URL) must not
-        // kill the whole pass
-        failed++;
-        opts.onProgress?.(
-          `${row.erpNumber}/${listing.countryCode}: ${err instanceof Error ? err.message : "capture failed"}`,
-        );
-      }
-      await new Promise((resolve) => setTimeout(resolve, ARCHIVE_DELAY_MS));
-    }
-    if (attempted > 0) products++;
-  }
-  return { products, captured, duplicates, failed };
+  return { products: 0, captured: r.captured, duplicates: r.duplicates, failed: r.failed, notFound: r.notFound };
 }
 
 // Explicit admin request for ONE product: captures its page in every Lidl
 // country shop it is listed in (countries that already have a snapshot are
-// re-fetched too — the content dedupe collapses unchanged ones).
+// re-fetched too — the content dedupe collapses unchanged ones). URLs known
+// to return 404 are skipped: they are never retried outside an explicit
+// per-snapshot retry.
 export async function archiveProductEverywhere(
   erp: string,
   opts: { shouldStop?: () => boolean; onProgress?: (line: string) => void } = {},
@@ -399,6 +663,7 @@ export async function archiveProductEverywhere(
   let captured = 0;
   let duplicates = 0;
   let failed = 0;
+  let skipped = 0;
   const errors: string[] = [];
   let countries = 0;
   for (const listing of listings) {
@@ -407,6 +672,11 @@ export async function archiveProductEverywhere(
     if (seenCountries.has(cc)) continue;
     seenCountries.add(cc);
     countries++;
+    const urlRow = await ensureArchivedUrl({ url: listing.url!, erpNumber: erp, countryCode: cc, kind: "product" });
+    if (urlRow?.notFound) {
+      skipped++;
+      continue;
+    }
     const r = await captureArchive({
       erp,
       url: listing.url!,
@@ -422,7 +692,29 @@ export async function archiveProductEverywhere(
     }
     await new Promise((resolve) => setTimeout(resolve, ARCHIVE_DELAY_MS));
   }
+  if (skipped) opts.onProgress?.(`Skipped ${skipped} URL${skipped === 1 ? "" : "s"} that previously returned 404`);
   return { countries, captured, duplicates, failed, errors };
+}
+
+// Queues allowlisted Lidl pages linked from a captured page (product-related
+// info pages, manuals hosted on Lidl domains, other public pages). Cap per
+// capture keeps discovery from flooding the registry; already-known URLs are
+// not re-created.
+export async function discoverLinkedUrls(
+  html: string,
+  baseUrl: string,
+  opts: { cap?: number; onProgress?: (line: string) => void } = {},
+): Promise<number> {
+  const cap = opts.cap ?? DISCOVER_LINKS_PER_PAGE;
+  const links = extractArchiveLinks(html, baseUrl, cap * 4);
+  let added = 0;
+  for (const link of links) {
+    if (added >= cap) break;
+    const row = await ensureArchivedUrl({ url: link, kind: "linked", source: "discovery" });
+    if (row?.isNew) added++;
+  }
+  if (added) opts.onProgress?.(`Discovered ${added} new Lidl page${added === 1 ? "" : "s"} from links`);
+  return added;
 }
 
 // Reads a stored snapshot back for serving. Returns null when the row is not
@@ -525,6 +817,90 @@ export async function inlineImages(
 }
 
 
+// Fetches url(...) references (fonts, icons, background images, SVGs) from
+// the inlined <style> blocks and replaces them with data URIs, so the
+// archived page is visually self-contained even after Lidl removes the assets
+// from its CDN. Allowlisted hosts only, hard caps, best-effort per asset.
+const CSS_ASSET_MIME: Record<string, string> = {
+  ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf", ".otf": "font/otf",
+  ".eot": "application/vnd.ms-fontobject", ".svg": "image/svg+xml", ".png": "image/png",
+  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
+  ".avif": "image/avif", ".ico": "image/x-icon",
+};
+
+export async function inlineCssAssets(
+  html: string,
+  baseUrl: string,
+  progress?: (line: string) => void,
+): Promise<string> {
+  const CSS_URL_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+  const styleRe = /<style\b[^>]*>[\s\S]*?<\/style\s*>/gi;
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const block of html.match(styleRe) ?? []) {
+    for (const um of block.matchAll(CSS_URL_RE)) {
+      const raw = um[2].trim();
+      if (!raw || raw.startsWith("data:") || raw.startsWith("#")) continue;
+      try {
+        const u = new URL(raw, baseUrl);
+        if (u.protocol !== "https:" || !hostAllowed(u.hostname)) continue;
+        const abs = u.toString();
+        if (!seen.has(abs)) {
+          seen.add(abs);
+          candidates.push(abs);
+        }
+      } catch {
+        // unresolvable asset reference — left as-is
+      }
+      if (candidates.length >= CSS_ASSET_MAX) break;
+    }
+    if (candidates.length >= CSS_ASSET_MAX) break;
+  }
+  if (!candidates.length) return html;
+
+  const dataUris = new Map<string, string>();
+  let total = 0;
+  for (const url of candidates) {
+    if (dataUris.size >= CSS_ASSET_MAX || total >= CSS_ASSET_MAX_TOTAL) break;
+    try {
+      const res = await safeFetch(url, {
+        headers: { "user-agent": USER_AGENT, accept: "*/*" },
+        timeoutMs: CSS_ASSET_TIMEOUT_MS,
+        maxBytes: CSS_ASSET_MAX_BYTES,
+        hostSuffixes: ARCHIVE_HOST_SUFFIXES,
+      });
+      if (!res.body.length) continue;
+      const ext = url.match(/\.(woff2?|ttf|otf|eot|svg|png|jpe?g|webp|gif|avif|ico)(?=\?|$)/i)?.[1]?.toLowerCase() ?? "";
+      const mime = (res.contentType ?? "").split(";")[0].trim();
+      const resolved =
+        CSS_ASSET_MIME[`.${ext}`] ?? (mime && mime !== "application/octet-stream" ? mime : "");
+      if (!resolved) continue;
+      total += res.body.length;
+      dataUris.set(url, `data:${resolved};base64,${res.body.toString("base64")}`);
+    } catch {
+      // asset unreachable at capture time — its live reference stays as-is
+    }
+  }
+  if (!dataUris.size) return html;
+  let inlined = 0;
+  const out = html.replace(styleRe, (block) =>
+    block.replace(CSS_URL_RE, (m, _q, raw: string) => {
+      let abs: string;
+      try {
+        abs = new URL(raw.trim(), baseUrl).toString();
+      } catch {
+        return m;
+      }
+      const dataUri = dataUris.get(abs);
+      if (!dataUri) return m;
+      inlined++;
+      return `url("${dataUri}")`;
+    }),
+  );
+  if (inlined) progress?.(`Inlined ${inlined} CSS asset${inlined === 1 ? "" : "s"} (fonts/icons)`);
+  return out;
+}
+
 // Reads a snapshot's fallback screenshot (best-effort capture aid). Returns
 // null when the snapshot has none or the path does not match the expected
 // shape exactly.
@@ -565,10 +941,10 @@ export async function retryArchive(id: string): Promise<CaptureResult> {
   const row = await prisma.pageArchive.findUnique({ where: { id } });
   if (!row) throw new Error("Unknown snapshot");
   if (row.status === "success") {
-    return { ok: true, archiveId: row.id, duplicate: true, error: null };
+    return { ok: true, archiveId: row.id, duplicate: true, error: null, notFound: false };
   }
   if (!row.erpNumber) throw new Error("The product for this snapshot no longer exists — delete it instead");
-  const r = await captureArchive({ erp: row.erpNumber, url: row.url, countryCode: row.countryCode });
+  const r = await captureArchive({ erp: row.erpNumber, url: row.url, countryCode: row.countryCode, force: true });
   if (r.ok) await prisma.pageArchive.delete({ where: { id } }).catch(() => null);
   return r;
 }

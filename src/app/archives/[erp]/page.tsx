@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import type { Metadata } from "next";
 import { prisma } from "@/lib/db";
 import { BackButton } from "@/components/BackButton";
-import { countryFlag, fmtDate, fmtDateTime } from "@/lib/format";
+import { countryFlag, fmtDate, fmtArchiveStamp } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 
@@ -58,7 +58,7 @@ export default async function ArchiveHistoryPage({ params }: { params: Promise<{
             <tbody>
               {snapshots.map((s) => (
                 <tr key={s.id}>
-                  <td>{fmtDate(s.capturedAt)}</td>
+                  <td>{fmtArchiveStamp(s.capturedAt)}</td>
                   <td>
                     {countryFlag(s.countryCode)} {s.countryCode}
                   </td>
@@ -77,7 +77,7 @@ export default async function ArchiveHistoryPage({ params }: { params: Promise<{
         </div>
       )}
       <p className="meta" style={{ marginTop: 10 }}>
-        Last capture attempt: {snapshots[0] ? fmtDateTime(snapshots[0].capturedAt) : "—"}
+        Newest snapshot: {snapshots[0] ? fmtArchiveStamp(snapshots[0].capturedAt) : "—"}
       </p>
     </div>
   );

@@ -265,6 +265,7 @@ model Product {
   notifications   Notification[]
   manuals         Manual[]
   pageArchives    PageArchive[]
+  archivedUrls    ArchivedUrl[]
   manualCheckedAt DateTime?
 }
 
@@ -407,6 +408,10 @@ model PageArchive {
   id          String   @id // randomUUID
   erpNumber   String?
   product     Product? @relation(fields: [erpNumber], references: [erpNumber], onDelete: SetNull)
+  // canonical URL registry entry (null for snapshots created before it was
+  // introduced — they keep working and are linked lazily on the next pass)
+  urlId       String?
+  urlRef      ArchivedUrl? @relation(fields: [urlId], references: [id], onDelete: SetNull)
   countryCode String
   // original Lidl URL as requested + the URL after redirects
   url         String
@@ -428,6 +433,40 @@ model PageArchive {
   @@index([erpNumber, countryCode, capturedAt])
   @@index([erpNumber, status])
   @@index([status])
+  @@index([urlId])
+}
+
+// Canonical registry of every Lidl URL known to the archiver — one row per
+// URL identity (normalized, deduplicated), with all of its snapshots hanging
+// off PageArchive.urlId. Covers product pages AND non-product Lidl pages
+// discovered from archived content (info pages, manuals hosted on Lidl
+// domains). Per-URL capture state lives here: lastSuccessAt marks covered
+// URLs, notFound marks known-dead ones (skipped by ordinary passes, still
+// retryable explicitly), failCount/lastError track retryable temporary
+// failures (timeouts, 429, 5xx) with exponential backoff.
+model ArchivedUrl {
+  id            String        @id // randomUUID
+  url           String        @unique
+  host          String
+  // product | info | manual | linked
+  kind          String        @default("product")
+  // crawl | discovery | admin
+  source        String        @default("crawl")
+  countryCode   String?
+  erpNumber     String?
+  product       Product?      @relation(fields: [erpNumber], references: [erpNumber], onDelete: SetNull)
+  addedAt       DateTime      @default(now())
+  lastAttemptAt DateTime?
+  lastSuccessAt DateTime?
+  lastError     String?
+  failCount     Int           @default(0)
+  notFound      Boolean       @default(false)
+
+  snapshots PageArchive[]
+
+  @@index([notFound, lastSuccessAt])
+  @@index([lastSuccessAt])
+  @@index([kind, source])
 }
 
 // One row per archived Lidl leaflet (weekly flyer) per country

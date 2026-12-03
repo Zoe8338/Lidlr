@@ -2,14 +2,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   ArchiveUrlError,
+  archiveBackoffMs,
   archiveRelPath,
+  buildArchiveCsp,
+  canonicalizeUrl,
   contentSha256,
+  extractArchiveLinks,
   extractImageUrls,
   extractPageTitle,
   extractStylesheetLinks,
   hostAllowed,
   isMeaningfulCapture,
   isSafeArchiveRelPath,
+  rewriteArchiveLinks,
   safeErp,
   sanitizeArchivedHtml,
   validateArchiveUrl,
@@ -116,6 +121,108 @@ test("extractImageUrls resolves, dedupes and allowlists image sources", () => {
   // cap is honored
   const many = Array.from({ length: 30 }, (_, i) => `<img src="/img/${i}.jpg">`).join("");
   assert.equal(extractImageUrls(many, "https://www.lidl.de/p/x", 5).length, 5);
+});
+
+test("canonicalizeUrl creates one identity per URL", () => {
+  const base = canonicalizeUrl("https://www.lidl.de/p/parkside-20v/p100251345");
+  assert.equal(base, "https://www.lidl.de/p/parkside-20v/p100251345");
+  // tracking noise and fragments collapse to the same identity
+  assert.equal(
+    canonicalizeUrl("https://WWW.Lidl.de/p/parkside-20v/p100251345#details?utm_source=x&utm_campaign=y"),
+    base,
+  );
+  assert.equal(
+    canonicalizeUrl("https://www.lidl.de/p/parkside-20v/p100251345?gclid=abc"),
+    base,
+  );
+  // real query params survive
+  assert.equal(
+    canonicalizeUrl("https://www.lidl.de/q/search?q=drill&page=2"),
+    "https://www.lidl.de/q/search?q=drill&page=2",
+  );
+  // non-archivable URLs are rejected
+  assert.equal(canonicalizeUrl("http://www.lidl.de/p/x"), null);
+  assert.equal(canonicalizeUrl("https://evil.example/p/x"), null);
+  assert.equal(canonicalizeUrl("not a url"), null);
+});
+
+test("extractArchiveLinks queues only real allowlisted Lidl pages", () => {
+  const html = `<body>
+    <a href="/p/other-product/p1001">product</a>
+    <a href="https://replay.lidl.de/static/app.js">asset</a>
+    <a href="https://www.lidl.de/cart">cart</a>
+    <a href="https://www.lidl.de/login">login</a>
+    <a href="https://www.lidl.de/p/another/p1002?utm_source=x#top">tracked</a>
+    <a href="https://evil.example/page">external</a>
+    <a href="mailto:info@lidl.de">mail</a>
+    <a href="/p/other-product/p1001">dupe</a>
+    <a href="/service/help-centre">info page</a>
+  </body>`;
+  const links = extractArchiveLinks(html, "https://www.lidl.de/p/x/p1000");
+  assert.deepEqual(links, [
+    "https://www.lidl.de/p/other-product/p1001",
+    "https://www.lidl.de/p/another/p1002",
+    "https://www.lidl.de/service/help-centre",
+  ]);
+  // cap honored
+  const many = Array.from({ length: 30 }, (_, i) => `<a href="/p/p${i}/p200${i}">x</a>`).join("");
+  assert.equal(extractArchiveLinks(many, "https://www.lidl.de/p/x/p1000", 5).length, 5);
+});
+
+test("rewriteArchiveLinks keeps navigation inside the archive", () => {
+  const html = `<body>
+    <a href="/p/other/p1001">internal</a>
+    <a href="https://www.lidl.de/info">absolute internal</a>
+    <a href="https://evil.example/x">external</a>
+    <a href="javascript:void(0)">script</a>
+  </body>`;
+  const out = rewriteArchiveLinks(html, "https://www.lidl.de/p/x/p1000");
+  assert.equal(
+    out.includes(`href="/api/archives/lookup?u=${encodeURIComponent("https://www.lidl.de/p/other/p1001")}"`),
+    true,
+  );
+  assert.equal(
+    out.includes(`href="/api/archives/lookup?u=${encodeURIComponent("https://www.lidl.de/info")}"`),
+    true,
+  );
+  assert.equal(/href="#"[^>]*>external/.test(out), true);
+  // no live Lidl or external URL survives in any href
+  assert.equal(/href="https?:\/\//.test(out), false);
+  // sanitizeArchivedHtml applies the rewriting automatically (the pinned
+  // <base href> legitimately keeps the captured URL; <a> links must not)
+  const sanitized = sanitizeArchivedHtml(html, "https://www.lidl.de/p/x/p1000");
+  assert.equal(sanitized.includes("/api/archives/lookup?u="), true);
+  assert.equal(/<a\b[^>]*href="https?:\/\//.test(sanitized), false);
+});
+
+test("buildArchiveCsp keeps the sandbox opaque and blocks external active requests", () => {
+  const interactive = buildArchiveCsp(true);
+  const statc = buildArchiveCsp(false);
+  for (const csp of [interactive, statc]) {
+    assert.equal(csp.includes("allow-same-origin"), false);
+    assert.equal(csp.includes("allow-forms"), false);
+    assert.equal(csp.includes("allow-popups"), false);
+    assert.equal(csp.includes("allow-top-navigation"), false);
+    assert.equal(csp.startsWith("sandbox"), true);
+    assert.equal(csp.includes("form-action 'none'"), true);
+  }
+  assert.equal(interactive.includes("allow-scripts"), true);
+  const scriptSrc = interactive.split(";").find((d) => d.trim().startsWith("script-src")) ?? "";
+  assert.equal(scriptSrc.includes("https://*.lidl.de"), true);
+  const connectSrc = interactive.split(";").find((d) => d.trim().startsWith("connect-src")) ?? "";
+  assert.equal(connectSrc.includes("https://*.lidl.de"), true);
+  // active capabilities are allowlisted, never https:-wide (a bare https:
+  // source would appear followed by whitespace or a directive terminator)
+  assert.equal(/script-src https:([\s;])/.test(interactive), false);
+  assert.equal(/connect-src https:([\s;])/.test(interactive), false);
+  assert.equal(statc.includes("script-src"), false);
+});
+
+test("archiveBackoffMs doubles with a 24h ceiling", () => {
+  assert.equal(archiveBackoffMs(0), 5 * 60_000);
+  assert.equal(archiveBackoffMs(1), 10 * 60_000);
+  assert.equal(archiveBackoffMs(2), 20 * 60_000);
+  assert.equal(archiveBackoffMs(20), 24 * 3_600_000);
 });
 
 test("isMeaningfulCapture rejects empty and bot-walled pages", () => {

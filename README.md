@@ -679,17 +679,26 @@ page ("Anleitungen & Downloads", served from `manuals.sit-connect.com`). Lidlr a
 - Products whose page fetch **failed** (network, bot wall) are retried on the next pass —
   only pages that were actually fetched and contain no manuals are marked as checked.
 
-## Product page archive ("Archived version")
+## Lidl website archive ("Archived version")
 
-Wayback Machine-style snapshots of the **original Lidl product pages**, stored and served by Lidlr
-so product information survives Lidl removing, changing or disabling a page (discontinued products,
-old specifications, references):
+Wayback Machine-style snapshots of **Lidl pages** (product pages first, plus discovered related
+pages), stored and served by Lidlr so product information survives Lidl removing, changing or
+disabling a page (discontinued products, old specifications, references):
 
 - Product pages show two separate actions per country in the store-page column: **Official page ↗**
   (the live Lidl page, new tab) and **Archived version** (opens Lidlr's preserved copy in a
-  leaflet-viewer-style pop-up, with the capture date and a snapshot selector when several versions
-  exist). No archive link is shown until a snapshot exists; `/archives/<erp>` lists all snapshots
-  of a product and `/archives/<erp>/<snapshotId>` is a standalone viewer.
+  leaflet-viewer-style pop-up, with the exact capture stamp — e.g. `03 December 2026 · 17:42:18
+  UTC` — and a snapshot selector when several versions exist). No archive link is shown until a
+  snapshot exists; `/archives/<erp>` lists all snapshots of a product,
+  `/archives/<erp>/<snapshotId>` is a standalone viewer, and `/archives/u/<urlId>` shows the full
+  snapshot history of one archived URL.
+- **URL registry** (`ArchivedUrl` table): every eligible Lidl URL has one canonical identity
+  (normalised: HTTPS, allowlisted Lidl storefront host, tracking params and fragments stripped)
+  with any number of `PageArchive` snapshots attached. Rows carry `kind` (product / info / manual
+  / linked), `source` (crawl / discovery / admin), country, optional ERP link, and per-URL capture
+  state: `lastAttemptAt`, `lastSuccessAt`, `lastError`, `failCount` and a `notFound` flag. Existing
+  snapshots keep working — legacy rows are linked to registry entries lazily by a throttled
+  reconcile pass, and deleting a product keeps its historical snapshots (`onDelete: SetNull`).
 - **Capture method (1:1)**: with `ARCHIVE_BROWSER=1` (default in docker-compose; chromium is bundled
   in the image) each page is first **rendered in headless chromium** — Lidl's gallery and most of
   its markup are built by JavaScript, which a plain HTML fetch never sees. The browser walks the
@@ -703,11 +712,10 @@ old specifications, references):
   URL, and scripts are only kept when `ARCHIVE_INTERACTIVE=1` (see serving isolation below).
 - **Storage**: gzip-compressed HTML under `data/archives/<erp>/<snapshotId>/index.html.gz` in the
   `lidlr-data` volume, one directory per snapshot — snapshots are **never overwritten or silently
-  replaced**, identical content is deduplicated (sha256) instead, and a hard cap
-  (`MAX_SNAPSHOTS_PER_PRODUCT`, 100) only refuses *new* captures. Metadata (status, dates, sizes,
-  checksum, capture errors) lives in the `PageArchive` table; failed captures are recorded as
-  `status = failed` rows for diagnostics only and are **never served**. Deleting a product keeps its
-  historical snapshots (`onDelete: SetNull`).
+  replaced**, identical content is deduplicated (sha256) instead, and a per-URL cap
+  (`ARCHIVE_MAX_SNAPSHOTS`, default 100, range 10–1000) only refuses *new* captures. Metadata
+  (status, dates, sizes, checksum, capture errors) lives in the `PageArchive` table; failed
+  captures are recorded as `status = failed` rows for diagnostics only and are **never served**.
 - **Serving isolation** (`ARCHIVE_INTERACTIVE`, default `1` in docker-compose): interactive mode
   keeps the page's own scripts in the snapshot so the archived page **looks and behaves like the
   live one** (working gallery, scrolling through images). It is a deliberate deviation from the
@@ -723,30 +731,47 @@ old specifications, references):
   rendition. The screenshot route (`/api/archives/<id>/screenshot`, a JPEG produced by Lidlr
   itself) backs up the standalone viewer when the stored HTML can no longer be read. The page
   endpoint is rate-limited.
-- **Serving isolation**: snapshots are served from `/api/archives/<id>/page` with
-  `Content-Security-Policy: sandbox` (no `allow-same-origin`, no `allow-scripts`), and both viewer
-  iframes add `sandbox=""` — archived content is untrusted, runs no JavaScript and cannot reach
-  Lidlr cookies, sessions or APIs. The endpoint is rate-limited.
-- **Integrated into every crawl**: after each country's crawl finishes, `runCrawl` archives a
-  bounded batch (`ARCHIVE_PER_CRAWL`, default 25 pages, `0` disables) of that country's
-  (product, country) pairs that don't have a snapshot yet — tracked products first, then most
-  recently seen — so the whole catalog drains over a few daily runs without hammering Lidl (polite
-  `ARCHIVE_DELAY_MS`, default 1 s, between pages). **Every Lidl shop a product is listed in gets
-  its own snapshot** (language, price and availability differ per storefront). With
-  `ARCHIVE_REARCHIVE_DAYS > 0`, pairs whose newest snapshot is older than that many days get fresh
-  historical versions; the default `0` archives each pair once. The crawl summary reports the
-  batch as `archived`.
+- **Active requests stay allowlisted**: in interactive mode `script-src`/`connect-src` are
+  restricted to the Lidl storefront hosts (images/styles/fonts/media may still come from Lidl's
+  CDNs so the page renders faithfully), so archived JavaScript can never phone home to third
+  parties.
+- **Internal navigation inside the archive**: links in a stored snapshot are rewritten at capture
+  time — allowlisted Lidl links point at `/api/archives/lookup?u=…`, which 302s to the newest
+  snapshot of that URL when one exists and otherwise serves an explicit "not in the archive"
+  page (never the live site). External and non-Lidl links become inert. The lookup route
+  re-validates the canonical form and is rate-limited.
+- **Integrated into every crawl — queue, don't block**: the crawler queues each discovered
+  product's official Lidl URL for archival the moment its listing is saved (non-blocking; a
+  failure never breaks product ingestion — failed URLs stay in the registry and are retried with
+  exponential backoff). After each country's crawl finishes, `runCrawl` also archives a bounded
+  batch (`ARCHIVE_PER_CRAWL`, default 2000 pages, `0` disables) of that country's (product,
+  country) pairs without a snapshot — **every Lidl shop a product is listed in gets its own
+  snapshot** (language, price and availability differ per storefront).
+- **Bulk archival crawl** (Admin → Catalogue → Archives): runs as a background job over the URL
+  registry, `ARCHIVE_CRAWL_PAGES` pages per run (default **2000**, hard max 50 000) with a worker
+  pool (`ARCHIVE_CONCURRENCY`, default 2, max 6) and polite `ARCHIVE_DELAY_MS` pacing. Priority:
+  **never-archived URLs first**, recrawls only afterwards; known **404/410 URLs are skipped**
+  outside explicit retries; temporary failures (timeouts, 429, 5xx) back off exponentially
+  (5 min doubling to a 24 h ceiling) and stay retryable. Jobs are resumable — the work list is
+  derived from the database, so cancelling a job and starting a new one continues where it left
+  off — and progress is reported through the shared job system. Admin "recrawl stale" schedules
+  fresh historical snapshots for URLs older than N days (`ARCHIVE_REARCHIVE_DAYS` does the same
+  for per-crawl pairs); unchanged pages still dedupe by sha256.
 - **The look (and gallery) are preserved**: at capture time the page's own stylesheets
-  (allowlisted Lidl hosts, max 8 files / 4 MB) and up to 20 product images (≤1.5 MB each, 10 MB
-  total, `srcset`/`sizes` dropped on inlined tags) are **inlined into the stored HTML as data
-  URIs**, so the archived page keeps its original appearance — images included — even after Lidl
-  removes them from their CDN; relative image/font URLs keep resolving against the pinned
-  `<base href>`. With `ARCHIVE_INTERACTIVE=1` the page's own scripts hydrate the rendered DOM, so
-  the gallery is scrollable exactly like the live site, just without any purchase path.
-- **Admin controls** (Admin → Catalogue → Archives): request a capture for one product, bulk-capture
-  products without an archive (confirmation checkbox, per-run limit through the shared job slots),
-  view capture dates/statuses/errors, retry failed captures, delete individual snapshots, clean
-  orphaned files and see storage use. Public browsing never triggers outbound fetches.
+  (allowlisted Lidl hosts, max 12 files) and up to 48 images (≤3 MB each, 24 MB total,
+  `srcset`/`sizes` dropped on inlined tags) are **inlined into the stored HTML as data URIs**;
+  `url(...)` references inside inlined CSS pull in a further 30 font/icon/SVG/CSS assets
+  (≤1.5 MB each, 8 MB total), so typography and icons survive Lidl's CDN too. Relative URLs keep
+  resolving against the pinned `<base href>`. With `ARCHIVE_INTERACTIVE=1` the page's own scripts
+  hydrate the rendered DOM, so the gallery is scrollable exactly like the live site, just without
+  any purchase path.
+- **Admin controls** (Admin → Catalogue → Archives): start a bulk crawl (confirmation checkbox),
+  recrawl stale URLs, retry temporary failures (clears backoff so the next run re-attempts them),
+  request a capture for one product, view capture dates/statuses/errors, delete individual
+  snapshots, clean orphaned files, and see a stat row (snapshots stored, known URLs, covered,
+  pending, 404s, temp failures, last successful capture, running archive jobs) plus the **URL
+  registry table** (kind, source, status badge, snapshot count, last attempt — each row links to
+  the per-URL history page). Public browsing never triggers outbound fetches.
 - **Legality/robots**: captures use the same public product URLs and polite pacing as the existing
   crawler, fetch nothing behind CAPTCHAs or logins, and do not bypass anti-bot measures. Snapshots
   are for personal, non-redistributed preservation via your own instance.

@@ -65,6 +65,9 @@ export type RenderedCapture = {
   html: string;
   screenshot: Buffer | null;
   finalUrl: string;
+  // main-frame HTTP status (null when unknown) — lets the caller recognize
+  // dead pages (404/410) even though the browser happily renders the body
+  status: number | null;
 };
 
 function hostAllowedForCapture(hostname: string): boolean {
@@ -103,7 +106,7 @@ async function renderOnce(rawUrl: string): Promise<RenderedCapture | null> {
         void req.abort();
       }
     });
-    await page.goto(rawUrl, { waitUntil: "networkidle2", timeout: NAV_TIMEOUT_MS });
+    const response = await page.goto(rawUrl, { waitUntil: "networkidle2", timeout: NAV_TIMEOUT_MS });
 
     const finalUrl = page.url();
     const host = (() => {
@@ -132,7 +135,7 @@ async function renderOnce(rawUrl: string): Promise<RenderedCapture | null> {
     } catch {
       // screenshot is a fallback aid, never worth failing the capture
     }
-    return { html, screenshot, finalUrl };
+    return { html, screenshot, finalUrl, status: response?.status() ?? null };
   } catch {
     return null;
   } finally {

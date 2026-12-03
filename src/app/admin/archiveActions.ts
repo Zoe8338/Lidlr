@@ -61,18 +61,19 @@ export async function adminArchiveProduct(formData: FormData) {
   revalidate();
 }
 
-// Bulk capture: every (product, country) pair that has a store page but no
-// recent snapshot yet.
-export async function adminArchiveMissing(formData: FormData) {
+// Full archival crawl over the URL registry: never-archived pages first
+// (known 404s excluded, temporary failures retried after backoff), then
+// re-archives of stale snapshots. Default budget 2,000 pages per run.
+export async function adminArchiveCrawl(formData: FormData) {
   try {
     const admin = await guard();
     if (formData.get("confirm") !== "on") {
       throw new Error("This fetches many pages from Lidl — tick the confirmation box to run it");
     }
-    const maxRaw = Number(formData.get("max") || 50);
-    const max = Number.isFinite(maxRaw) && maxRaw > 0 ? Math.min(Math.floor(maxRaw), 500) : 50;
+    const maxRaw = Number(formData.get("max") || 2000);
+    const max = Number.isFinite(maxRaw) && maxRaw > 0 ? Math.min(Math.floor(maxRaw), 50000) : 2000;
     const started = await startAdminJob({
-      name: `archive product pages (up to ${max})`,
+      name: `archive crawl (up to ${max} pages)`,
       type: "archive-bulk",
       scope: "missing",
       requestedBy: admin.email,
@@ -87,7 +88,59 @@ export async function adminArchiveMissing(formData: FormData) {
       started ? "Archive capture started." : "Archive capture not started — all background job slots are busy",
       started,
     );
-    if (started) await recordAudit({ actor: admin.email, action: "archive.bulk", target: "products", detail: `max ${max}` });
+    if (started) await recordAudit({ actor: admin.email, action: "archive.bulk", target: "crawl", detail: `max ${max}` });
+  } catch (err) {
+    setFlash(err instanceof Error ? err.message : String(err), false);
+  }
+  revalidate();
+}
+
+// Re-queues URLs whose last attempt failed with a temporary error (timeout,
+// 429, 5xx) so the next crawl retries them immediately. Known 404 URLs are
+// deliberately left alone.
+export async function adminRetryArchiveFailures() {
+  try {
+    const admin = await guard();
+    const { count } = await prisma.archivedUrl.updateMany({
+      where: { notFound: false, lastError: { not: null } },
+      data: { lastError: null, failCount: 0, lastAttemptAt: null },
+    });
+    setFlash(count ? `Re-queued ${count} failed URL${count === 1 ? "" : "s"} for the next archive crawl.` : "No failed URLs to re-queue.", true);
+    if (count) await recordAudit({ actor: admin.email, action: "archive.retry-failures", target: "registry", detail: `${count} urls` });
+  } catch (err) {
+    setFlash(err instanceof Error ? err.message : String(err), false);
+  }
+  revalidate();
+}
+
+// Recrawl: captures fresh historical snapshots of already-archived pages
+// whose newest snapshot is older than the given number of days. Runs AFTER
+// unarchived pages — the crawl pass handles that ordering itself.
+export async function adminRecrawlStale(formData: FormData) {
+  try {
+    const admin = await guard();
+    if (formData.get("confirm") !== "on") {
+      throw new Error("This fetches many pages from Lidl — tick the confirmation box to run it");
+    }
+    const daysRaw = Number(formData.get("days") || 30);
+    const days = Number.isFinite(daysRaw) && daysRaw > 0 ? Math.min(Math.floor(daysRaw), 3650) : 30;
+    const maxRaw = Number(formData.get("max") || 2000);
+    const max = Number.isFinite(maxRaw) && maxRaw > 0 ? Math.min(Math.floor(maxRaw), 50000) : 2000;
+    const started = await startAdminJob({
+      name: `archive recrawl (${days}+ days old, up to ${max})`,
+      type: "archive-recrawl",
+      scope: "stale",
+      requestedBy: admin.email,
+      fn: async (job: JobHandle) => {
+        const { archiveUrlCrawl, reconcileArchivedUrls } = await import("@/lib/archives");
+        await reconcileArchivedUrls();
+        return JSON.stringify(
+          await archiveUrlCrawl({ max, rearchiveDays: days, shouldStop: job.cancelled, onProgress: job.progress }),
+        );
+      },
+    });
+    setFlash(started ? "Recrawl started." : "Recrawl not started — all background job slots are busy", started);
+    if (started) await recordAudit({ actor: admin.email, action: "archive.recrawl", target: "stale", detail: `${days}d max ${max}` });
   } catch (err) {
     setFlash(err instanceof Error ? err.message : String(err), false);
   }
