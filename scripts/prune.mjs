@@ -11,7 +11,7 @@ import { inFamily } from "../src/lib/lidl/catalog.ts";
 
 const prisma = new PrismaClient();
 const APPLY = process.argv.includes("--apply");
-const FAMILIES = ["parkside", "esmara", "crivit", "livery", "cien", "silvercrest", "dentalux", "livarno"];
+const FAMILIES = ["parkside", "esmara", "crivit", "livery", "cien", "silvercrest", "dentalux", "livarno", "ultimate-speed"];
 
 const isOwn = (p) =>
   FAMILIES.some((f) => inFamily(f, p.brandName, [p.title, p.titleEn].filter(Boolean).join(" ")));

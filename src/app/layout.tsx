@@ -26,6 +26,7 @@ export const metadata: Metadata = {
     "crivit catalog",
     "silvercrest price history",
     "livarno",
+    "ultimate speed",
     "lidl eu price comparison",
   ],
   openGraph: { siteName: "Lidlr", type: "website" },
