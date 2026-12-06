@@ -24,6 +24,7 @@ const BRAND_SHORTCUTS: { family: string; label: string; subline?: string }[] = [
   { family: "silvercrest", label: "Silvercrest Kitchen Tools", subline: "Silvercrest Kitchen Tools" },
   { family: "dentalux", label: "Dentalux" },
   { family: "livarno", label: "Livarno" },
+  { family: "ultimate-speed", label: "Ultimate Speed" },
 ];
 
 function brandHref(s: { family: string; subline?: string }): string {

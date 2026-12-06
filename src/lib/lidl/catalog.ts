@@ -57,6 +57,7 @@ export const BRANDS: { slug: string; family: string; queries: string[] }[] = [
   { slug: "livarno", family: "livarno", queries: ["LIVARNO"] },
   { slug: "livarno-lux", family: "livarno", queries: ["LIVARNO LUX", "LIVARNO LUXE"] },
   { slug: "livarno-home", family: "livarno", queries: ["LIVARNO HOME", "LIVARNO MAISON"] },
+  { slug: "ultimate-speed", family: "ultimate-speed", queries: ["ULTIMATE SPEED"] },
 ];
 
 export function slugifyBrand(raw: string | undefined | null): string | undefined {
@@ -78,6 +79,7 @@ export function slugifyBrand(raw: string | undefined | null): string | undefined
   if (/cien/.test(s)) return "cien";
   if (/dentalux|denta?lux/.test(s)) return "dentalux";
   if (/crivit/.test(s)) return "crivit";
+  if (/ultimate[\s-]*speed/.test(s)) return "ultimate-speed";
   return s;
 }
 
@@ -154,7 +156,8 @@ export function detectBrandSlug(brandName: string | null | undefined, title: str
 export function inFamily(family: string, brandName?: string | null, title?: string | null): boolean {
   const fam = (family || "").split("-")[0].toUpperCase();
   if (!fam) return true;
-  const variants = fam === "LIVERY" ? ["LIVERY", "LIVERGY"] : [fam];
+  const full = (family || "").replace(/-/g, " ").toUpperCase();
+  const variants = fam === "LIVERY" ? ["LIVERY", "LIVERGY"] : full !== fam ? [full] : [fam];
   const hay = `${brandName ?? ""} ${title ?? ""}`.toUpperCase();
   return variants.some((v) => hay.includes(v));
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { detectBrandSlug } from "../src/lib/lidl/catalog.ts";
+import { detectBrandSlug, inFamily, slugifyBrand } from "../src/lib/lidl/catalog.ts";
 
 describe("detectBrandSlug (title-based sub-brand detection)", () => {
   it("title with a sub-line upgrades the base brand", () => {
@@ -41,5 +41,18 @@ describe("detectBrandSlug (title-based sub-brand detection)", () => {
 
   it("brand family beats an unrelated title mention", () => {
     assert.equal(detectBrandSlug("ESMARA", "fits Parkside drill presses"), "esmara");
+  });
+
+  it("detects Ultimate Speed from label and title", () => {
+    assert.equal(detectBrandSlug("ULTIMATE SPEED", "ULTIMATE SPEED compressor 12V"), "ultimate-speed");
+    assert.equal(detectBrandSlug(null, "Ultimate Speed tyre inflator"), "ultimate-speed");
+    assert.equal(slugifyBrand("Ultimate Speed"), "ultimate-speed");
+  });
+
+  it("inFamily matches the full multi-word family name", () => {
+    assert.equal(inFamily("ultimate-speed", "ULTIMATE SPEED", "ULTIMATE SPEED tyre inflator"), true);
+    assert.equal(inFamily("ultimate-speed", null, "Ultimate Speed battery charger"), true);
+    assert.equal(inFamily("ultimate-speed", "PARKSIDE", "Parkside drill"), false);
+    assert.equal(inFamily("ultimate-speed", null, "Ultimate guide to tools"), false);
   });
 });

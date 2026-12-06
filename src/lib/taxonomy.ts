@@ -23,6 +23,7 @@ export const BRAND_SEED: { name: string; slug: string; parent?: string; descript
   { name: "Livarno", slug: "livarno" },
   { name: "Livarno Lux", slug: "livarno-lux", parent: "livarno" },
   { name: "Livarno Home", slug: "livarno-home", parent: "livarno" },
+  { name: "Ultimate Speed", slug: "ultimate-speed" },
 ];
 
 export type CategorySeed = { name: string; slug: string; children?: { name: string; slug: string }[] };
