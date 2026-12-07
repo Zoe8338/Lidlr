@@ -608,7 +608,7 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
 .page-back a { font-size: 13.5px; }
 
 /* In-page PDF viewer (/view/pdf?url=...) */
-.pdf-viewer { display: flex; flex-direction: column; min-height: calc(100vh - 130px); }
+.pdf-viewer { display: flex; flex-direction: column; }
 .pdf-bar { display: flex; align-items: center; gap: 10px; margin: 16px 0 10px; }
 .pdf-bar .button { padding: 7px 14px; font-size: 13px; }
 .pdf-title {
@@ -631,12 +631,19 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
   box-shadow: var(--shadow-1);
 }
 .pdf-frame .notice { margin: 16px; }
-/* pdf.js canvas viewer (works on mobile browsers + installed PWA) */
+/* pdf.js canvas viewer (works on mobile browsers + installed PWA).
+   The viewer is given a definite height so the scroll area below owns all
+   remaining viewport space and the PAGE itself never scrolls: the wrap's
+   height is measured in JS (header + toolbar + footer aware); the calc
+   below is only the pre-JS fallback (header + bar + nav + footer estimate). */
 .pdfjs-wrap {
   flex: 1;
   display: flex;
   flex-direction: column;
   min-height: 0;
+  height: calc(100vh - 250px);
+  height: calc(100dvh - 250px);
+  min-height: 340px;
 }
 .pdfjs-nav {
   display: flex;
@@ -651,26 +658,64 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
   min-width: 9ch;
   text-align: center;
 }
-.pdfjs-zoom { display: flex; gap: 6px; margin-left: auto; }
+.pdfjs-modes {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  overflow: hidden;
+  background: var(--surface);
+}
+.pdfjs-mode {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  padding: 5px 12px;
+  min-height: var(--ctl-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pdfjs-mode + .pdfjs-mode { border-left: 1px solid var(--border); }
+.pdfjs-mode.active { background: var(--accent); color: var(--on-accent); }
+.pdfjs-mode:disabled { opacity: 0.5; cursor: default; }
+.pdfjs-zoom { display: flex; align-items: center; gap: 6px; }
+.pdfjs-zoom .button { height: var(--ctl-sm); }
+.pdfjs-zoom-label {
+  color: var(--muted);
+  font-size: var(--fs-sm);
+  min-width: 7ch;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .pdfjs-scroll {
   flex: 1;
+  min-height: 0;
   overflow: auto;
+  display: flex; /* children centre themselves with margin: auto */
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--surface);
   box-shadow: var(--shadow-1);
   padding: 10px;
-  min-height: 70vh;
+  /* -webkit-overflow-scrolling touch kept from the old min-height version */
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
 }
 .pdfjs-canvas {
-  display: block;
-  margin: 0 auto;
-  max-width: 100%;
-  height: auto;
+  /* margin: auto centres the page in both axes when it fits and collapses to
+     0 when it overflows, so larger-than-area renders scroll without clipping */
+  margin: auto;
+  flex: none;
   border-radius: 6px;
   background: #fff;
   box-shadow: 0 1px 4px rgb(0 0 0 / 0.15);
 }
+.pdfjs-scroll .empty { margin: auto; }
 
 /* ---- Dark theme ---- */
 [data-theme="dark"] {
