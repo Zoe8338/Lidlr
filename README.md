@@ -741,13 +741,16 @@ disabling a page (discontinued products, old specifications, references):
   snapshot of that URL when one exists and otherwise serves an explicit "not in the archive"
   page (never the live site). External and non-Lidl links become inert. The lookup route
   re-validates the canonical form and is rate-limited.
-- **Integrated into every crawl — queue, don't block**: the crawler queues each discovered
+- **Integrated into every crawl — archive follows the item**: the crawler queues each discovered
   product's official Lidl URL for archival the moment its listing is saved (non-blocking; a
   failure never breaks product ingestion — failed URLs stay in the registry and are retried with
-  exponential backoff). After each country's crawl finishes, `runCrawl` also archives a bounded
-  batch (`ARCHIVE_PER_CRAWL`, default 2000 pages, `0` disables) of that country's (product,
-  country) pairs without a snapshot — **every Lidl shop a product is listed in gets its own
-  snapshot** (language, price and availability differ per storefront).
+  exponential backoff), and **also queues the same item's store page in every other country it
+  is already listed in**, so archiving covers the whole item, not just the storefront that
+  happened to crawl it. After each country's crawl finishes, `runCrawl` archives a bounded batch
+  (`ARCHIVE_PER_CRAWL`, default 2000 pages, `0` disables) driven by the items just crawled: each
+  item's page is captured **in every Lidl shop it shows in** (language, price and availability
+  differ per storefront), never-archived pages first; any leftover budget drains that country's
+  remaining unarchived registry URLs (older catalog entries).
 - **Bulk archival crawl** (Admin → Catalogue → Archives): runs as a background job over the URL
   registry, `ARCHIVE_CRAWL_PAGES` pages per run (default **2000**, hard max 50 000) with a worker
   pool (`ARCHIVE_CONCURRENCY`, default 2, max 6) and polite `ARCHIVE_DELAY_MS` pacing. Priority:

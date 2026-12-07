@@ -526,6 +526,9 @@ export async function archiveUrlCrawl(
   opts: {
     max?: number;
     countries?: string[];
+    // restrict the work list to these products (all their countries) — used
+    // by the per-crawl pass so a crawled item is archived everywhere it shows
+    erps?: string[];
     rearchiveDays?: number;
     shouldStop?: () => boolean;
     onProgress?: (line: string) => void;
@@ -533,6 +536,7 @@ export async function archiveUrlCrawl(
 ): Promise<{ processed: number; captured: number; duplicates: number; failed: number; notFound: number; recrawled: number }> {
   const budget = Math.max(1, Math.min(Math.floor(opts.max ?? DEFAULT_ARCHIVE_CRAWL), HARD_MAX_ARCHIVE_CRAWL));
   const wanted = opts.countries?.map((c) => c.toUpperCase()).filter((c) => /^[A-Z]{2}$/.test(c));
+  const erpWanted = opts.erps?.length ? [...new Set(opts.erps)].slice(0, 2000) : null;
   const rearchiveDays = opts.rearchiveDays ?? Number(process.env.ARCHIVE_REARCHIVE_DAYS || 0);
   const progress = opts.onProgress;
   const summary = { processed: 0, captured: 0, duplicates: 0, failed: 0, notFound: 0, recrawled: 0 };
@@ -550,6 +554,7 @@ export async function archiveUrlCrawl(
           lastSuccessAt: null,
           OR: [{ lastAttemptAt: null }, { lastAttemptAt: { lt: backoffFloor } }],
           ...(wanted?.length ? { countryCode: { in: wanted } } : {}),
+          ...(erpWanted ? { erpNumber: { in: erpWanted } } : {}),
         },
         orderBy: [{ lastAttemptAt: "asc" }, { addedAt: "asc" }],
         take,
@@ -561,6 +566,7 @@ export async function archiveUrlCrawl(
         lastSuccessAt: { not: null, lt: new Date(now - rearchiveDays * 86_400_000) },
         OR: [{ lastAttemptAt: null }, { lastAttemptAt: { lt: backoffFloor } }],
         ...(wanted?.length ? { countryCode: { in: wanted } } : {}),
+        ...(erpWanted ? { erpNumber: { in: erpWanted } } : {}),
       },
       orderBy: { lastSuccessAt: "asc" },
       take,
@@ -631,18 +637,29 @@ export async function archiveProductPages(
   opts: {
     maxPerRun?: number;
     countries?: string[];
+    // item-driven coverage: archive these products in every country they are
+    // listed in (the crawler passes the items it just crawled)
+    erps?: string[];
     shouldStop?: () => boolean;
     onProgress?: (line: string) => void;
   } = {},
-): Promise<{ products: number; captured: number; duplicates: number; failed: number; notFound: number }> {
+): Promise<{ products: number; processed: number; captured: number; duplicates: number; failed: number; notFound: number }> {
   await reconcileArchivedUrls();
   const r = await archiveUrlCrawl({
     max: opts.maxPerRun,
     countries: opts.countries,
+    erps: opts.erps,
     shouldStop: opts.shouldStop,
     onProgress: opts.onProgress,
   });
-  return { products: 0, captured: r.captured, duplicates: r.duplicates, failed: r.failed, notFound: r.notFound };
+  return {
+    products: 0,
+    processed: r.processed,
+    captured: r.captured,
+    duplicates: r.duplicates,
+    failed: r.failed,
+    notFound: r.notFound,
+  };
 }
 
 // Explicit admin request for ONE product: captures its page in every Lidl

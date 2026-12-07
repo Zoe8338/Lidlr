@@ -35,6 +35,7 @@ export type CrawlSummary = {
 
 // Product-page archive pass per crawled country (bounded, polite — the whole
 // catalog drains over a few daily runs; see the README's archive section).
+// Item-driven: a crawled item is archived in every country it is listed in.
 // 0 disables it.
 const ARCHIVE_PER_CRAWL = Math.max(0, Number(process.env.ARCHIVE_PER_CRAWL || 2000));
 
@@ -224,6 +225,24 @@ async function upsertItem(item: LidlItem, cc: CountryConfig): Promise<{ isNew: b
         kind: "product",
         source: "crawl",
       });
+      // the item is now known to exist here; also queue its store page in
+      // every OTHER country it is already listed in, so archiving follows the
+      // item across all its countries instead of waiting for each national
+      // crawl to rediscover it. Idempotent registry writes only — no fetches.
+      const siblings = await prisma.listing.findMany({
+        where: { erpNumber: item.erpNumber, url: { not: null }, NOT: { countryCode: cc.code } },
+        select: { url: true, countryCode: true },
+        take: 40,
+      });
+      for (const s of siblings) {
+        await ensureArchivedUrl({
+          url: s.url!,
+          erpNumber: item.erpNumber,
+          countryCode: s.countryCode,
+          kind: "product",
+          source: "crawl",
+        });
+      }
     } catch {
       // archival queueing must never break product discovery
     }
@@ -415,16 +434,39 @@ export async function runCrawl(opts: CrawlOptions = {}): Promise<CrawlSummary> {
 
     if (ARCHIVE_PER_CRAWL > 0 && countryItems.length) {
       try {
-        const r = await archiveProductPages({
+        // Item-driven coverage: the items crawled THIS pass get their store
+        // page archived in EVERY Lidl country they are listed in (never-
+        // archived pages first) — not just the country that was crawled.
+        const touchedErps = [...new Set(countryItems.map((i) => i.erpNumber))].slice(0, 2000);
+        let r = await archiveProductPages({
+          erps: touchedErps,
           maxPerRun: ARCHIVE_PER_CRAWL,
-          countries: [cc.code],
           shouldStop: opts.shouldStop,
           onProgress: opts.onProgress,
         });
         archived += r.captured + r.duplicates;
+        // leftover budget drains this country's remaining unarchived registry
+        // URLs (older catalog entries this crawl did not touch)
+        if (r.processed < ARCHIVE_PER_CRAWL && !opts.shouldStop?.()) {
+          const r2 = await archiveProductPages({
+            countries: [cc.code],
+            maxPerRun: ARCHIVE_PER_CRAWL - r.processed,
+            shouldStop: opts.shouldStop,
+            onProgress: opts.onProgress,
+          });
+          archived += r2.captured + r2.duplicates;
+          r = {
+            products: 0,
+            processed: r.processed + r2.processed,
+            captured: r.captured + r2.captured,
+            duplicates: r.duplicates + r2.duplicates,
+            failed: r.failed + r2.failed,
+            notFound: r.notFound + r2.notFound,
+          };
+        }
         if (r.captured + r.duplicates + r.failed > 0) {
           opts.onProgress?.(
-            `${cc.code}: archived ${r.captured + r.duplicates} product page${r.captured + r.duplicates === 1 ? "" : "s"}${r.failed ? `, ${r.failed} failed` : ""}`,
+            `${cc.code}: archived ${r.captured + r.duplicates} product page${r.captured + r.duplicates === 1 ? "" : "s"} across countries${r.failed ? `, ${r.failed} failed` : ""}`,
           );
         }
       } catch {
