@@ -9,11 +9,18 @@ import type { PDFDocumentProxy } from "pdfjs-dist";
 // at a time. Everything loads lazily: the pdf.js bundle is only fetched when
 // this component mounts, so the rest of the app never pays for it.
 //
-// Desktop (>= 769px): fit-page default — the page is scaled by the smaller of
-// the width-based and height-based ratios of the measured viewing area, so a
-// whole leaflet page is visible immediately, centred, without page-level
-// scrolling. Fit Width and manual zoom (50%–300% of the fit-page scale) are
-// available for close reading.
+// Desktop (>= 769px): "reading" default — a balanced scale between Fit Page
+// (whole page visible, often too small to read) and Fit Width (wide, lots of
+// scrolling). The reading scale is min(width-fit, READING_FACTOR × height-fit):
+// it always respects the available width and renders a page roughly 135% of
+// the viewer height, so ~75% of the leaflet page is immediately visible and
+// readable with a short scroll for the rest. Fit Page, Fit Width and manual
+// zoom (50%–300% of the fit-page scale) remain available in the toolbar.
+//
+// The viewing area's height is plain CSS (72vh on the scroll container) — no
+// JS height measurement. The previous measured-height chain (window.innerHeight
+// − top − 8 with a Math.max(300, …) floor) proved layout-timing dependent in
+// real desktop conditions and collapsed to its floor, leaving a ~250px box.
 //
 // Mobile (<= 768px): the original fit-width experience from commit 3dd8752 is
 // preserved — scale = (availableWidth / pageWidth) * zoom with zoom 100%–300%,
@@ -27,11 +34,16 @@ const DESKTOP_MQ = "(min-width: 769px)";
 // Desktop custom-zoom range, relative to the fit-page scale.
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 3;
+// Desktop "reading" mode: the height-fit ratio is multiplied by this factor
+// (capped by the width-fit), so the rendered page is ~135% of the viewer
+// height — about 75% of the page visible on open, per the "70–80% immediately
+// visible" intent. Dynamic: derived from the actual page and viewer sizes.
+const READING_FACTOR = 1.35;
 // Restored mobile zoom range (multiplier over fit-width), from 3dd8752.
 const MOBILE_ZOOM_MIN = 1;
 const MOBILE_ZOOM_MAX = 3;
 
-type FitMode = "page" | "width" | "custom";
+type FitMode = "reading" | "page" | "width" | "custom";
 
 const clamp = (z: number, min: number, max: number) =>
   Math.min(max, Math.max(min, Number(z.toFixed(2))));
@@ -60,9 +72,6 @@ export function PdfViewer({ src, title }: { src: string; title: string }) {
   // mobile only the width is tracked — the old fit-width behaviour needs no
   // height measurement, and tracking height would re-render as the page grows.
   const [size, setSize] = useState({ w: 0, h: 0 });
-  // Desktop only: measured height of the whole viewer so the scroll area gets
-  // a definite height and the page itself never scrolls (CSS calc fallback).
-  const [viewerH, setViewerH] = useState<number | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
 
   // Desktop / mobile split at 768px, kept in sync with the CSS breakpoint.
@@ -75,9 +84,6 @@ export function PdfViewer({ src, title }: { src: string; title: string }) {
   }, []);
   useEffect(() => {
     desktopRef.current = isDesktop;
-    if (!isDesktop) {
-      setViewerH(null); // never let desktop height measurements touch mobile
-    }
   }, [isDesktop]);
 
   useEffect(() => {
@@ -85,7 +91,7 @@ export function PdfViewer({ src, title }: { src: string; title: string }) {
     setStatus("loading");
     setNumPages(0);
     setPage(1);
-    setMode("page");
+    setMode("reading");
     setZoom(1);
     baseRef.current = null;
     (async () => {
@@ -130,32 +136,6 @@ export function PdfViewer({ src, title }: { src: string; title: string }) {
     return () => ro.disconnect();
   }, []);
 
-  // Desktop only: give the viewer its definite height — everything below the
-  // sticky header and the PDF toolbar, down to (almost) the bottom of the
-  // viewport. The footer is NOT subtracted: it stays reachable with a small
-  // page scroll instead of eating the viewer's height (the old reserve of
-  // footer + its 60px/30px margins + body padding shrank Fit Page to a
-  // fraction of the screen). Mobile never runs this measurement.
-  useEffect(() => {
-    if (!isDesktop) return;
-    const measure = () => {
-      const wrap = wrapRef.current;
-      if (!wrap) return;
-      const top = wrap.getBoundingClientRect().top;
-      if (top <= 0) return; // page is scrolled — keep the previous height
-      setViewerH(Math.max(300, Math.floor(window.innerHeight - top - 8)));
-    };
-    measure();
-    window.addEventListener("resize", measure);
-    window.addEventListener("orientationchange", measure);
-    window.visualViewport?.addEventListener("resize", measure);
-    return () => {
-      window.removeEventListener("resize", measure);
-      window.removeEventListener("orientationchange", measure);
-      window.visualViewport?.removeEventListener("resize", measure);
-    };
-  }, [isDesktop]);
-
   useEffect(() => {
     const doc = docRef.current;
     const canvas = canvasRef.current;
@@ -175,6 +155,13 @@ export function PdfViewer({ src, title }: { src: string; title: string }) {
         if (!isDesktop) {
           // Restored mobile behaviour (3dd8752): fit width, zoom multiplier.
           scale = (size.w / base.width) * zoom;
+        } else if (mode === "reading") {
+          // Balanced default: never smaller than fit-page would be via the
+          // width term, capped by the width-fit, enlarged to ~135% of the
+          // height-fit so most of the page is readable without deep scrolling.
+          scale = size.h
+            ? Math.min(size.w / base.width, READING_FACTOR * (size.h / base.height))
+            : size.w / base.width;
         } else if (mode === "width") {
           scale = size.w / base.width;
         } else if (mode === "custom") {
@@ -266,16 +253,14 @@ export function PdfViewer({ src, title }: { src: string; title: string }) {
     ? `${Math.round(zoom * 100)}%`
     : mode === "custom"
       ? `${Math.round(zoom * 100)}%`
-      : mode === "page"
-        ? "Fit page"
-        : "Fit width";
+      : mode === "reading"
+        ? "Reading"
+        : mode === "page"
+          ? "Fit page"
+          : "Fit width";
 
   return (
-    <div
-      className="pdfjs-wrap"
-      ref={wrapRef}
-      style={viewerH != null ? { height: viewerH } : undefined}
-    >
+    <div className="pdfjs-wrap" ref={wrapRef}>
       <div className="pdfjs-nav">
         <button
           className="button ghost"
@@ -301,6 +286,15 @@ export function PdfViewer({ src, title }: { src: string; title: string }) {
           Next ›
         </button>
         <div className="pdfjs-modes" role="group" aria-label="Viewing mode">
+          <button
+            type="button"
+            className={`pdfjs-mode ${mode === "reading" ? "active" : ""}`}
+            aria-pressed={mode === "reading"}
+            disabled={status !== "ready"}
+            onClick={() => setMode("reading")}
+          >
+            Reading
+          </button>
           <button
             type="button"
             className={`pdfjs-mode ${mode === "page" ? "active" : ""}`}

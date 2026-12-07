@@ -632,18 +632,17 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
 }
 .pdf-frame .notice { margin: 16px; }
 /* pdf.js canvas viewer (works on mobile browsers + installed PWA).
-   The viewer is given a definite height so the scroll area below owns all
-   remaining viewport space and the PAGE itself never scrolls: the wrap's
-   height is measured in JS (header + toolbar + footer aware); the calc
-   below is only the pre-JS fallback (header + bar + nav + footer estimate). */
+   Desktop: the scroll container gets a plain deterministic CSS height (72vh
+   — roughly 70–75% of the browser viewport, leaving room for the header and
+   PDF toolbar) so the canvas always owns the majority of the screen. No JS
+   height measurement: the previous measured chain (innerHeight − top − 8,
+   floored at 300px) collapsed to its floor under real layout timing and left
+   a ~250px viewing box.
+   Mobile: the original experience from commit 3dd8752 is restored in the
+   media query below — the height rules here are overridden back to auto. */
 .pdfjs-wrap {
-  flex: 1;
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  height: calc(100vh - 250px);
-  height: calc(100dvh - 250px);
-  min-height: 340px;
 }
 .pdfjs-nav {
   display: flex;
@@ -693,8 +692,10 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
   white-space: nowrap;
 }
 .pdfjs-scroll {
-  flex: 1;
-  min-height: 0;
+  /* Deterministic desktop viewing height: ~72% of the viewport. The canvas
+     gets the majority of the vertical space; nothing can collapse it. */
+  height: 72vh;
+  min-height: 360px;
   overflow: auto;
   display: flex; /* children centre themselves with margin: auto */
   border: 1px solid var(--border);
@@ -730,6 +731,7 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
     min-height: 0;
   }
   .pdfjs-scroll {
+    height: auto; /* back to natural height — the 3dd8752 behaviour */
     display: block;
     min-height: 70vh;
   }
