@@ -36,6 +36,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import zlib from "node:zlib";
 import { spawn } from "node:child_process";
+import { isServiceReady } from "./readiness.mjs";
 
 const PORT = Number(process.env.PORT || 8900);
 const MODEL_DIR = path.resolve(process.env.MODEL_DIR || "/models");
@@ -577,14 +578,15 @@ const httpServer = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/ready") {
-      const readyPairs = [...state.pairs.keys()].filter((p) => state.pairs.get(p).worker);
       const required = langs.map((l) => `${l}-${TARGET}`);
-      const allReady = required.length > 0 && readyPairs.length === required.length;
+      const readyPairs = [...state.pairs.keys()].filter((p) => state.pairs.get(p).worker);
+      const missing = required.filter((p) => !state.pairs.get(p)?.worker);
+      const allReady = isServiceReady(required, state.pairs);
       return send(res, allReady ? 200 : 503, {
         ready: allReady,
         phase: state.phase,
         readyPairs,
-        missing: required.filter((p) => !readyPairs.includes(p)),
+        missing,
       });
     }
 
