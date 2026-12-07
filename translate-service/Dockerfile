@@ -56,6 +56,7 @@ RUN apt-get update \
 
 COPY --from=build /build/src/app/worker-cli /usr/local/bin/worker-cli
 COPY server.mjs /app/server.mjs
+COPY readiness.mjs /app/readiness.mjs
 
 ENV NODE_ENV=production \
     PORT=8900 \
