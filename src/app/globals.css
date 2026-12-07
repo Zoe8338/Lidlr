@@ -717,6 +717,33 @@ form.inline input[type="checkbox"] { width: auto; min-width: 0; accent-color: va
 }
 .pdfjs-scroll .empty { margin: auto; }
 
+/* Mobile (<= 768px): restore the original pdf.js viewer experience from
+   commit 3dd8752 — fit-width rendering, naturally growing scroll area
+   (min-height 70vh, page-level scrolling), canvas clamped to the container
+   width, and the simple prev/next + zoom toolbar. Desktop fit-page rules
+   (fixed measured height, flex centring, mode toggle) do not apply here. */
+@media (max-width: 768px) {
+  .pdf-viewer { min-height: calc(100vh - 130px); }
+  .pdfjs-wrap {
+    /* !important guards against any desktop height measurement leaking in */
+    height: auto !important;
+    min-height: 0;
+  }
+  .pdfjs-scroll {
+    display: block;
+    min-height: 70vh;
+  }
+  .pdfjs-canvas {
+    display: block;
+    margin: 0 auto;
+    max-width: 100%;
+    height: auto !important; /* overrides the desktop inline style guard */
+  }
+  .pdfjs-modes { display: none; }
+  .pdfjs-zoom-label { display: none; }
+  .pdfjs-zoom { margin-left: auto; }
+}
+
 /* ---- Dark theme ---- */
 [data-theme="dark"] {
   --bg: #101318;
