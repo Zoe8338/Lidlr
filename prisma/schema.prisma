@@ -609,6 +609,12 @@ model JobRun {
   error             String?
   // last few live progress lines while the job is running (cleared on finish)
   progress          String?
+  // structured live state for crawl jobs: JSON snapshot of counters, current
+  // operation and a recent-activity ring buffer, written throttled by the
+  // crawler and rendered by the admin Jobs tab. Nullable + additive — old rows
+  // simply have no state. (Safe migration: ALTER TABLE ADD COLUMN; no data is
+  // touched. This project applies schema via `prisma db push`.)
+  crawlState        String?
 }
 
 // Per-slot lease rows (admin-0 … admin-<N-1>) that gate concurrent admin job

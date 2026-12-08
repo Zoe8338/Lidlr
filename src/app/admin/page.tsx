@@ -58,6 +58,7 @@ import { PageNumbers } from "@/components/Pager";
 import HealthPanel from "./HealthPanel";
 import { Overview } from "./OverviewPanel";
 import { JobRunsTable } from "./JobRunsTable";
+import { CrawlLivePanel } from "./CrawlLivePanel";
 import { dictFor, type TranslationKey } from "@/lib/i18n/dictionaries";
 import { displayLang } from "@/lib/display";
 
@@ -188,8 +189,12 @@ async function Jobs({ page }: { page: number }) {
       I understand this job touches every enabled country
     </label>
   );
+  // live product-level crawl progress: the newest running crawl job reports a
+  // structured state snapshot (persisted, so a page refresh keeps it)
+  const runningCrawl = runs.find((r) => r.type === "crawl" && (r.status === "running" || r.status === "cancelling") && r.crawlState);
   return (
     <>
+    {runningCrawl ? <CrawlLivePanel job={runningCrawl} crawlState={runningCrawl.crawlState} /> : null}
     <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))" }}>
       <form action={adminRunJob} className="card" style={{ padding: 14, display: "grid", gap: 8 }}>
         <input type="hidden" name="job" value="crawl-all" />

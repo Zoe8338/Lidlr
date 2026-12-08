@@ -85,12 +85,29 @@ async function runAdminJob(formData: FormData) {
     case "crawl-country":
       if (!cc) throw new Error("Country code required");
       await runJob(`crawl ${cc}`, "crawl", cc, requestedBy, async (job) =>
-        JSON.stringify(await runCrawl({ countries: [cc], source: "admin", shouldStop: job.cancelled, onProgress: job.progress })),
+        JSON.stringify(
+          await runCrawl({
+            countries: [cc],
+            source: "admin",
+            shouldStop: job.cancelled,
+            onProgress: job.progress,
+            // product-level live state for the Jobs-tab crawl panel
+            onState: job.progressState,
+          }),
+        ),
       );
       break;
     case "crawl-all":
       await runJob("crawl all countries", "crawl", "all", requestedBy, async (job) =>
-        JSON.stringify(await runCrawl({ countries: undefined, source: "admin", shouldStop: job.cancelled, onProgress: job.progress })),
+        JSON.stringify(
+          await runCrawl({
+            countries: undefined,
+            source: "admin",
+            shouldStop: job.cancelled,
+            onProgress: job.progress,
+            onState: job.progressState,
+          }),
+        ),
       );
       break;
     case "leaflets-country":

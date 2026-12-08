@@ -44,6 +44,10 @@ export type JobHandle = {
   // appends a line to the run's live progress (last few lines are shown in
   // the admin UI while the job runs); silently ignored after completion
   progress: (line: string) => void;
+  // structured live state for crawl jobs (counters, current operation, recent
+  // activity): JSON-serialised throttled into JobRun.crawlState so the admin
+  // Jobs tab can render product-level progress that survives page refreshes
+  progressState: (state: Record<string, unknown>) => void;
 };
 
 export type JobStatus = {
@@ -58,6 +62,8 @@ export type JobStatus = {
   detail: string | null;
   error: string | null;
   progress: string | null;
+  // JSON snapshot of structured crawl state (crawler jobs only)
+  crawlState: string | null;
   stale: boolean;
 };
 
@@ -135,8 +141,42 @@ function stopProgress(runId: string): void {
   const buf = progressBufs.get(runId);
   if (buf?.timer) clearTimeout(buf.timer);
   progressBufs.delete(runId);
+  const sbuf = stateBufs.get(runId);
+  if (sbuf?.timer) clearTimeout(sbuf.timer);
+  stateBufs.delete(runId);
   // final flush clears the live lines; the finished run shows detail/error
-  void prisma.jobRun.update({ where: { id: runId }, data: { progress: null } }).catch(() => null);
+  void prisma.jobRun.update({ where: { id: runId }, data: { progress: null, crawlState: null } }).catch(() => null);
+}
+
+// Throttled structured-state persistence: the crawler reports a full state
+// snapshot (counters + recent activity); it is stored as JSON in
+// JobRun.crawlState, refreshed at most every PROGRESS_WRITE_MS so a
+// product-per-second crawl does not turn into a DB write storm.
+type StateBuf = { last: string; lastWrite: number; timer: ReturnType<typeof setTimeout> | null };
+const g3 = globalThis as unknown as { __lidlrJobState?: Map<string, StateBuf> };
+const stateBufs: Map<string, StateBuf> = (g3.__lidlrJobState ??= new Map());
+
+function flushState(runId: string): void {
+  const buf = stateBufs.get(runId);
+  if (!buf) return;
+  buf.lastWrite = Date.now();
+  buf.timer = null;
+  void prisma.jobRun.update({ where: { id: runId }, data: { crawlState: buf.last } }).catch(() => null);
+}
+
+function makeProgressState(runId: string): (state: Record<string, unknown>) => void {
+  const buf: StateBuf = { last: "", lastWrite: 0, timer: null };
+  stateBufs.set(runId, buf);
+  return (state) => {
+    try {
+      buf.last = JSON.stringify(state);
+    } catch {
+      return; // non-serialisable state must never break the job
+    }
+    if (buf.timer) return;
+    const wait = Math.max(0, PROGRESS_WRITE_MS - (Date.now() - buf.lastWrite));
+    buf.timer = setTimeout(() => flushState(runId), wait);
+  };
 }
 
 // Tries to take one of the job-slot leases. Returns null when all slots are
@@ -219,6 +259,7 @@ export async function startAdminJob(opts: {
   const entry = { cancelled: false };
   cancels.set(runId, entry);
   const report = makeProgress(runId);
+  const reportState = makeProgressState(runId);
   await prisma.jobRun.create({
     data: {
       id: runId,
@@ -235,7 +276,7 @@ export async function startAdminJob(opts: {
   });
   void (async () => {
     try {
-      const detail = clip(await opts.fn({ cancelled: () => entry.cancelled, progress: report }));
+      const detail = clip(await opts.fn({ cancelled: () => entry.cancelled, progress: report, progressState: reportState }));
       // a cross-replica cancel would not flip the process-local flag, so
       // re-read the row once at completion
       const row = await prisma.jobRun.findUnique({ where: { id: runId }, select: { cancelRequestedAt: true } }).catch(() => null);
@@ -287,12 +328,14 @@ function toStatus(r: {
   detail: string | null;
   error: string | null;
   progress?: string | null;
+  crawlState?: string | null;
 }): JobStatus {
   const running = r.status === "running";
   return {
     ...r,
     status: r.status === "succeeded" ? "succeeded" : r.status === "failed" ? "failed" : r.status === "cancelled" ? "cancelled" : running && r.cancelRequestedAt ? "cancelling" : "running",
     progress: r.progress ?? null,
+    crawlState: r.crawlState ?? null,
     stale: running && Date.now() - r.startedAt.getTime() > JOB_STALE_MS,
   };
 }
