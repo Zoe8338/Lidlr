@@ -934,11 +934,21 @@ async function Audit({ page }: { page: number }) {
 const NOTIF_PAGE = 50;
 
 async function Notifications({ page }: { page: number }) {
-  const [pending, delivered, total] = await Promise.all([
-    prisma.notification.count({ where: { emailed: false, whatsapp: false } }),
-    prisma.notification.count({ where: { OR: [{ emailed: true }, { whatsapp: true }] } }),
+  const [pending, failedCount, total] = await Promise.all([
+    prisma.notification.count({
+      where: { OR: [{ viaEmail: true, emailed: false }, { viaWhatsapp: true, whatsapp: false }] },
+    }),
+    prisma.notification.count({
+      where: {
+        AND: [
+          { OR: [{ viaEmail: true, emailed: false }, { viaWhatsapp: true, whatsapp: false }] },
+          { OR: [{ emailAttempts: { gt: 0 } }, { whatsappAttempts: { gt: 0 } }] },
+        ],
+      },
+    }),
     prisma.notification.count(),
   ]);
+  const delivered = total - pending;
   const pageCount = Math.max(1, Math.ceil(total / NOTIF_PAGE));
   const rows = await prisma.notification.findMany({
     orderBy: { createdAt: "desc" },
@@ -951,6 +961,7 @@ async function Notifications({ page }: { page: number }) {
       <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))" }}>
         {[
           ["Pending delivery", pending],
+          ["Failed (retrying)", failedCount],
           ["Delivered", delivered],
           ["Total", total],
         ].map(([label, n]) => (
@@ -961,8 +972,9 @@ async function Notifications({ page }: { page: number }) {
         ))}
       </div>
       <p className="meta" style={{ marginTop: 12 }}>
-        Pending rows are picked up by the scheduler&apos;s delivery pass. Retrying a delivered
-        notification re-sends it — only do that when the first send actually failed.
+        Email and WhatsApp are delivered independently by a dedicated worker (default every 5 min),
+        with exponential backoff per failed channel. Retrying one channel never resends a channel
+        that was already delivered.
       </p>
       <form action={adminSendTestEmail} style={{ margin: "8px 0 16px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
         <select name="template" defaultValue="generic" style={{ maxWidth: 220 }}>
@@ -976,25 +988,67 @@ async function Notifications({ page }: { page: number }) {
       </form>
       <div style={{ display: "grid", gap: 8 }}>
         {rows.map((n) => {
-          const isPending = !n.emailed && !n.whatsapp;
+          const emailDone = n.emailed || !n.viaEmail;
+          const waDone = n.whatsapp || !n.viaWhatsapp;
+          const deliveredRow = emailDone && waDone;
+          const attempted = n.emailAttempts > 0 || n.whatsappAttempts > 0;
+          const status = n.processing ? "processing" : deliveredRow ? "delivered" : attempted ? "failed" : "waiting";
+          const statusColor = status === "delivered" ? "#1a7f37" : status === "failed" ? "crimson" : status === "processing" ? "#0969da" : "#b58105";
+          const channelChip = (on: boolean, done: boolean, attempts: number, error: string | null, nextRetry: Date | null, processing: boolean, label: string) => {
+            if (!on) return <span className="meta">{label}: off</span>;
+            if (done) return <span className="meta" style={{ color: "#1a7f37" }}>{label}: delivered</span>;
+            if (processing) return <span className="meta" style={{ color: "#0969da" }}>{label}: sending…</span>;
+            if (attempts > 0) {
+              return (
+                <span className="meta" style={{ color: "crimson" }}>
+                  {label}: failed ×{attempts}{nextRetry ? ` · retry ${fmtDateTime(nextRetry)}` : " · gave up"}
+                </span>
+              );
+            }
+            return <span className="meta">{label}: waiting{error ? " (blocked)" : ""}</span>;
+          };
           return (
-            <div key={n.id} className="card" style={{ padding: "10px 14px", display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
-              <span className="meta">{fmtDateTime(n.createdAt)}</span>
-              <span className="badge" style={{ color: isPending ? "#b58105" : "#1a7f37" }}>{isPending ? "pending" : "delivered"}</span>
-              <strong style={{ flex: "1 1 240px", minWidth: 0, overflowWrap: "anywhere" }}>{n.title}</strong>
-              <span className="meta">to {n.user?.email ?? `user #${n.userId}`}</span>
-              <span className="meta">{[n.viaEmail ? "email" : null, n.viaWhatsapp ? "whatsapp" : null].filter(Boolean).join(" + ") || "—"}</span>
-              {isPending ? (
-                <form action={adminCancelNotification}>
-                  <input type="hidden" name="id" value={n.id} />
-                  <button className="button ghost" type="submit" style={{ color: "crimson", borderColor: "crimson" }}>Cancel</button>
-                </form>
-              ) : (
-                <form action={adminRetryNotification}>
-                  <input type="hidden" name="id" value={n.id} />
-                  <button className="button ghost" type="submit">Retry</button>
-                </form>
-              )}
+            <div key={n.id} className="card" style={{ padding: "10px 14px", display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
+                <span className="meta">{fmtDateTime(n.createdAt)}</span>
+                <span className="badge" style={{ color: statusColor }}>{status}</span>
+                <strong style={{ flex: "1 1 240px", minWidth: 0, overflowWrap: "anywhere" }}>{n.title}</strong>
+                <span className="meta">to {n.user?.email ?? `user #${n.userId}`}</span>
+              </div>
+              <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+                {channelChip(n.viaEmail, n.emailed, n.emailAttempts, n.lastEmailError, n.emailNextRetryAt, n.processing, "email")}
+                {channelChip(n.viaWhatsapp, n.whatsapp, n.whatsappAttempts, n.lastWhatsappError, n.whatsappNextRetryAt, n.processing, "whatsapp")}
+              </div>
+              {n.emailAttempts > 0 || n.whatsappAttempts > 0 ? (
+                <div className="meta" style={{ overflowWrap: "anywhere" }}>
+                  {[
+                    n.emailAttempts > 0 && (n.lastEmailError || "attempted") ? `email (${n.emailAttempts}×, last ${fmtDateTime(n.lastEmailAttemptAt ?? n.createdAt)}): ${n.lastEmailError ?? "no error recorded"}` : null,
+                    n.whatsappAttempts > 0 && (n.lastWhatsappError || "attempted") ? `whatsapp (${n.whatsappAttempts}×, last ${fmtDateTime(n.lastWhatsappAttemptAt ?? n.createdAt)}): ${n.lastWhatsappError ?? "no error recorded"}` : null,
+                  ].filter(Boolean).join(" — ")}
+                </div>
+              ) : null}
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {n.viaEmail && !n.emailed ? (
+                  <form action={adminRetryNotification}>
+                    <input type="hidden" name="id" value={n.id} />
+                    <input type="hidden" name="channel" value="email" />
+                    <button className="button ghost" type="submit">Retry email</button>
+                  </form>
+                ) : null}
+                {n.viaWhatsapp && !n.whatsapp ? (
+                  <form action={adminRetryNotification}>
+                    <input type="hidden" name="id" value={n.id} />
+                    <input type="hidden" name="channel" value="whatsapp" />
+                    <button className="button ghost" type="submit">Retry WhatsApp</button>
+                  </form>
+                ) : null}
+                {!deliveredRow ? (
+                  <form action={adminCancelNotification}>
+                    <input type="hidden" name="id" value={n.id} />
+                    <button className="button ghost" type="submit" style={{ color: "crimson", borderColor: "crimson" }}>Cancel</button>
+                  </form>
+                ) : null}
+              </div>
             </div>
           );
         })}

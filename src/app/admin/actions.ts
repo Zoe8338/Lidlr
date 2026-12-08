@@ -474,19 +474,40 @@ export async function adminDeleteLeaflet(formData: FormData) {
 
 // ---- Notification centre (operations) ---------------------------------------
 
-// Re-queues a notification for delivery by resetting its channel flags — the
-// next delivery pass sends it again. Audited; duplicate sends are possible if
-// the first delivery actually succeeded, so the UI asks before retrying.
+// Re-queues ONE delivery channel (email | whatsapp | all) by resetting that
+// channel's flag, attempt counter, error and retry timer — the next delivery
+// pass sends it again. A succeeded channel is never reset (retrying only the
+// failed channel can't accidentally resend a delivered message). Audited.
 export async function adminRetryNotification(formData: FormData) {
   const admin = await guard("notifications");
   try {
     const id = Number(formData.get("id") || 0);
+    const channel = String(formData.get("channel") || "all");
+    if (!["email", "whatsapp", "all"].includes(channel)) throw new Error("Unknown retry channel");
     const n = await prisma.notification.findUnique({ where: { id } });
     if (!n) throw new Error("Notification not found");
-    if (!n.emailed && !n.whatsapp) throw new Error("This notification is still pending — nothing to retry");
-    await prisma.notification.update({ where: { id }, data: { emailed: false, whatsapp: false } });
-    await recordAudit({ actor: admin.email, action: "notification.retry", target: `notification #${id} (user #${n.userId})` });
-    setFlash(`Re-queued notification #${id} for delivery.`);
+    const emailRetryable = n.viaEmail && !n.emailed;
+    const waRetryable = n.viaWhatsapp && !n.whatsapp;
+    const emailReset = channel !== "whatsapp" && emailRetryable
+      ? { emailed: false, emailAttempts: 0, lastEmailError: null, emailNextRetryAt: null }
+      : {};
+    const waReset = channel !== "email" && waRetryable
+      ? { whatsapp: false, whatsappAttempts: 0, lastWhatsappError: null, whatsappNextRetryAt: null }
+      : {};
+    if (Object.keys(emailReset).length === 0 && Object.keys(waReset).length === 0) {
+      throw new Error("Nothing to retry for that channel — it was either not requested or already delivered");
+    }
+    await prisma.notification.update({
+      where: { id },
+      data: { ...emailReset, ...waReset, processing: false, processingAt: null },
+    });
+    await recordAudit({
+      actor: admin.email,
+      action: "notification.retry",
+      target: `notification #${id} (user #${n.userId})`,
+      detail: `channel=${channel}`,
+    });
+    setFlash(`Re-queued ${channel === "all" ? "all pending channels" : channel} of notification #${id} for delivery.`);
   } catch (err) {
     setFlash(err instanceof Error ? err.message : String(err), false);
   }
@@ -501,7 +522,9 @@ export async function adminCancelNotification(formData: FormData) {
     const id = Number(formData.get("id") || 0);
     const n = await prisma.notification.findUnique({ where: { id } });
     if (!n) throw new Error("Notification not found");
-    if (n.emailed || n.whatsapp) throw new Error("Already delivered — use retry instead of cancelling");
+    const emailDone = n.emailed || !n.viaEmail;
+    const waDone = n.whatsapp || !n.viaWhatsapp;
+    if (emailDone && waDone) throw new Error("Already delivered — use retry instead of cancelling");
     await prisma.notification.delete({ where: { id } });
     await recordAudit({ actor: admin.email, action: "notification.cancel", target: `notification #${id} (user #${n.userId})`, detail: n.title.slice(0, 120) });
     setFlash(`Cancelled pending notification #${id}.`);

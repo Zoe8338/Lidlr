@@ -172,8 +172,9 @@ export function encryptSecret(plain: string): string {
 export function decryptSecret(stored: string | null | undefined): string | null {
   if (!stored) return null;
   if (!stored.startsWith("v1:")) return stored;
-  const [tag, iv, data] = stored.slice(3).split(":");
-  if (!tag || !iv || !data) return null;
+  // ciphertext layout matches encryptSecret: v1:<iv>:<tag>:<data>
+  const [iv, tag, data] = stored.slice(3).split(":");
+  if (!iv || !tag || !data) return null;
   try {
     const decipher = createDecipheriv("aes-256-gcm", encKey(), Buffer.from(iv, "base64"));
     decipher.setAuthTag(Buffer.from(tag, "base64"));

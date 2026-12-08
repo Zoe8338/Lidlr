@@ -400,10 +400,31 @@ model Notification {
   viaWhatsapp  Boolean  @default(false)
   emailed      Boolean  @default(false)
   whatsapp     Boolean  @default(false)
+  // Per-channel delivery bookkeeping. Email and WhatsApp have fully
+  // independent delivery states: a channel is retried (with exponential
+  // backoff, up to MAX_DELIVERY_ATTEMPTS) until its flag flips to true, and a
+  // successful channel is never resent. All columns are additive and nullable
+  // or defaulted, so existing rows stay valid (schema is applied with
+  // `prisma db push` at container start — no destructive change).
+  // processing marks a row claimed by the delivery worker so overlapping
+  // passes (or app replicas) never send the same notification twice;
+  // processingAt older than the stale threshold lets a crashed claim be
+  // reclaimed.
+  processing           Boolean   @default(false)
+  processingAt         DateTime?
+  emailAttempts        Int       @default(0)
+  whatsappAttempts     Int       @default(0)
+  lastEmailAttemptAt   DateTime?
+  lastWhatsappAttemptAt DateTime?
+  lastEmailError       String?
+  lastWhatsappError    String?
+  emailNextRetryAt     DateTime?
+  whatsappNextRetryAt  DateTime?
   createdAt    DateTime @default(now())
 
   @@index([userId, createdAt])
   @@index([erpNumber, message])
+  @@index([processing, processingAt])
 }
 
 // One row per preserved copy of an original Lidl product page. Snapshots are

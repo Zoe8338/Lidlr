@@ -113,16 +113,25 @@ The in-app scheduler (disable with `SCHEDULER_DISABLED=1`) runs inside the web
 process — no external cron needed:
 
 - **Boot pass** — ~60 s after the container starts: full crawl of every enabled
-  country × brand, then tracking evaluation → notification delivery → leaflet
-  fetch → leaflet-offer evaluation → delivery → manuals + descriptions pass.
+  country × brand, then tracking evaluation → leaflet fetch → leaflet-offer
+  evaluation → manuals + descriptions pass.
 - **Every 10 minutes** it checks each enabled country's **local time**; once a
   shop's local clock has passed 05:00 (`CRAWL_HOUR`, default 5) and it wasn't
   crawled in the last 22 h, that country is crawled — countries stay due until
   they've actually been crawled, so a heavy night (13+ countries share CET)
   drains over successive ticks (max 4 per tick, ~70 min) instead of being
-  skipped. After each country's crawl: tracking evaluation + notification
-  delivery + a capped manuals pass. So every country gets a fresh **daily**
-  crawl at 05:00 *its* time (covering the Monday and Friday drops).
+  skipped. After each country's crawl: tracking evaluation + a capped manuals
+  pass. So every country gets a fresh **daily** crawl at 05:00 *its* time
+  (covering the Monday and Friday drops).
+- **Notification delivery** runs on its **own** worker, independent of the
+  crawl tick: one pass ~15 s after startup, then every 5 minutes
+  (`NOTIFICATION_DELIVERY_INTERVAL_MS`, minimum 30 s). Email and WhatsApp have
+  fully independent delivery states — a failure on one channel never blocks or
+  resends the other. Failed channels retry with exponential backoff (2 min →
+  1 h cap, `NOTIFICATION_RETRY_BASE_MS` / `NOTIFICATION_RETRY_MAX_MS`, at most
+  `NOTIFICATION_MAX_ATTEMPTS` = 10 tries) and are always visible on the admin
+  Notifications tab with per-channel retry buttons. A slow or failing crawl
+  never delays notification delivery.
 - **Leaflets** are refreshed per country **right after that country's crawl**
   (at most every 12 h, `LEAFLET_INTERVAL_MS`), so a new weekly flyer is in the
   archive within a few hours of appearing; a global fallback refresh runs every

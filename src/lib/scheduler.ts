@@ -10,6 +10,13 @@ const TICK_MS = 10 * 60 * 1000;
 const CRAWL_HOUR = Number(process.env.CRAWL_HOUR || 5); // local time of each shop
 const MIN_GAP_MS = 22 * 3600 * 1000;
 const LEAFLET_INTERVAL_MS = Number(process.env.LEAFLET_INTERVAL_MS || 12 * 3600 * 1000);
+// Dedicated notification-delivery cadence, fully independent of the crawl tick
+// (default 5 min, floored at 30 s). Notifications are delivered even when
+// crawls fail or run for hours.
+const NOTIFICATION_DELIVERY_INTERVAL_MS = Math.max(30_000, Number(process.env.NOTIFICATION_DELIVERY_INTERVAL_MS || 5 * 60 * 1000));
+// One delivery pass shortly after application startup, so pending
+// notifications are picked up without waiting for the first interval.
+const NOTIF_BOOT_DELAY_MS = 15 * 1000;
 
 const TZ: Record<string, string> = {
   DE: "Europe/Berlin", AT: "Europe/Vienna", FR: "Europe/Paris", IT: "Europe/Rome",
@@ -76,6 +83,31 @@ const markLeafletFetched = async (code: string, when = new Date()) => {
   await prisma.country.update({ where: { code }, data: { lastLeafletAt: when } }).catch(() => null);
 };
 
+// ---- notification delivery worker ------------------------------------------
+// Runs on its own interval with its own lock: the main tick's `busy` lock (long
+// crawls, leaflets, manuals, images) never blocks or delays delivery, and
+// overlapping delivery passes are skipped rather than queued.
+let notifBusy = false;
+
+export async function runNotificationDeliveryPass(): Promise<{ processed: number; sent: number; failed: number } | null> {
+  if (notifBusy) {
+    console.log("[scheduler] notification delivery pass skipped — previous pass still running");
+    return null;
+  }
+  notifBusy = true;
+  const t0 = Date.now();
+  try {
+    const res = await deliverPendingNotifications();
+    console.log(`[scheduler] notification delivery pass: ${res.processed} processed, ${res.sent} sent, ${res.failed} failed in ${Date.now() - t0}ms`);
+    return res;
+  } catch (e) {
+    console.error(`[scheduler] notification delivery pass failed after ${Date.now() - t0}ms:`, e);
+    return null;
+  } finally {
+    notifBusy = false;
+  }
+}
+
 async function tick() {
   if (busy) return;
   busy = true;
@@ -105,15 +137,16 @@ async function tick() {
         offersDirty = true;
       }
     }
+    // Notification delivery is NOT tied to crawl success: the dedicated
+    // worker below runs on NOTIFICATION_DELIVERY_INTERVAL_MS regardless of
+    // whether anything was crawled (or whether crawls are failing).
     if (crawled) {
       await safe("track-eval", () => evaluateTrackings());
-      await safe("notif-delivery", () => deliverPendingNotifications());
       await safe("manuals+descriptions", () => fetchManuals({ maxPerRun: 150 }));
       await safe("image-archive", () => fetchImages({ maxPerRun: 400 }));
     }
     if (offersDirty) {
       await safe("leaflet-offers", () => evaluateLeafletOffers());
-      await safe("notif-delivery", () => deliverPendingNotifications());
     }
     if (boot) {
       // catch-up pass at start so a fresh deployment has everything quickly —
@@ -132,10 +165,8 @@ async function tick() {
         console.log("[scheduler] boot: crawl state is fresh — no catch-up needed");
       }
       await safe("track-eval", () => evaluateTrackings());
-      await safe("notif-delivery", () => deliverPendingNotifications());
       await safe("leaflets", () => fetchLeaflets());
       await safe("leaflet-offers", () => evaluateLeafletOffers());
-      await safe("notif-delivery-2", () => deliverPendingNotifications());
       await safe("manuals+descriptions", () => fetchManuals({ maxPerRun: 150 }));
       await safe("image-archive", () => fetchImages({ maxPerRun: 400 }));
       lastLeaflets = Date.now();
@@ -148,7 +179,6 @@ async function tick() {
       lastLeaflets = Date.now();
       await safe("leaflets-daily", () => fetchLeaflets());
       await safe("leaflet-offers", () => evaluateLeafletOffers());
-      await safe("notif-delivery-3", () => deliverPendingNotifications());
     }
     // prune translation diagnostics older than 30 days
     if (boot === false && Date.now() - lastLeaflets > LEAFLET_INTERVAL_MS) {
@@ -168,6 +198,13 @@ export function startScheduler() {
     void tick();
     setInterval(tick, TICK_MS);
   }, 60 * 1000);
+  // dedicated notification worker: one pass shortly after startup (so pending
+  // notifications left over from before a restart deploy are delivered fast),
+  // then its own interval — never gated on the crawl tick or its lock
+  setTimeout(() => {
+    void runNotificationDeliveryPass();
+    setInterval(() => void runNotificationDeliveryPass(), NOTIFICATION_DELIVERY_INTERVAL_MS);
+  }, NOTIF_BOOT_DELAY_MS);
   // restore persisted crawl state before the first tick
   void loadState();
 }
