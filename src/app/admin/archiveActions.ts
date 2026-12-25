@@ -195,3 +195,44 @@ export async function adminCleanArchiveOrphans() {
   }
   revalidate();
 }
+
+// Deletes redundant snapshots: for each URL, keeps the oldest snapshot and
+// then only those at least ARCHIVE_MIN_INTERVAL_DAYS apart; everything in
+// between is removed (row + files). Reclaims disk from the pre-throttle era
+// when every crawl stored a fresh snapshot. Requires explicit confirmation.
+export async function adminPruneRedundantArchives(formData: FormData) {
+  try {
+    const admin = await guard();
+    if (formData.get("confirm") !== "on") {
+      throw new Error("This permanently deletes archived snapshots — tick the confirmation box to run it");
+    }
+    const daysRaw = Number(formData.get("days") || 0);
+    const days = Number.isFinite(daysRaw) && daysRaw > 0 ? Math.min(Math.floor(daysRaw), 3650) : undefined;
+    const started = await startAdminJob({
+      name: `prune redundant archives${days ? ` (${days}d interval)` : ""}`,
+      type: "archive-prune",
+      scope: "redundant",
+      requestedBy: admin.email,
+      fn: async (job: JobHandle) => {
+        const { pruneRedundantArchives } = await import("@/lib/archives");
+        const r = await pruneRedundantArchives({
+          minIntervalDays: days,
+          shouldStop: job.cancelled,
+          onProgress: job.progress,
+        });
+        return (
+          `Pruned ${r.deleted} redundant snapshot(s) across ${r.urls} URLs — ` +
+          `${r.kept} kept, ${(r.freedBytes / 1024 / 1024 / 1024).toFixed(2)} GB freed`
+        );
+      },
+    });
+    setFlash(
+      started ? "Prune job started." : "Prune not started — all background job slots are busy",
+      started,
+    );
+    if (started) await recordAudit({ actor: admin.email, action: "archive.prune", target: "redundant", detail: days ? `${days}d` : "default" });
+  } catch (err) {
+    setFlash(err instanceof Error ? err.message : String(err), false);
+  }
+  revalidate();
+}

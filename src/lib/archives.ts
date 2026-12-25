@@ -51,6 +51,15 @@ export const MAX_SNAPSHOTS_PER_URL = Math.max(
   10,
   Math.min(Number(process.env.ARCHIVE_MAX_SNAPSHOTS || 100), 1000),
 );
+// Minimum days between two snapshots of the same URL. The daily crawl calls
+// captureArchive() for every product it encounters; without this throttle each
+// crawl would store a fresh snapshot whenever the page changed at all, filling
+// disk fast (each snapshot inlines images + CSS). Configurable via
+// ARCHIVE_MIN_INTERVAL_DAYS (default 15, 0 = disabled).
+export const ARCHIVE_MIN_INTERVAL_DAYS = Math.max(
+  0,
+  Math.min(Number(process.env.ARCHIVE_MIN_INTERVAL_DAYS || 15), 3650),
+);
 
 const USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
 // polite pacing between capture chunks in a bulk/crawl pass
@@ -274,6 +283,24 @@ export async function captureArchive(opts: {
   try {
     if (urlRow?.notFound && !opts.force) {
       return { ok: false, archiveId: null, duplicate: false, error: "URL previously returned 404", notFound: true };
+    }
+    // Throttle: skip if this URL was successfully archived within the minimum
+    // interval window. Force retries (admin "retry capture") bypass this.
+    if (ARCHIVE_MIN_INTERVAL_DAYS > 0 && !opts.force) {
+      const lastSuccess = await prisma.pageArchive.findFirst({
+        where: urlRow
+          ? { urlId: urlRow.id, status: "success" }
+          : { erpNumber: erp ?? undefined, countryCode: cc, status: "success" },
+        orderBy: { capturedAt: "desc" },
+        select: { capturedAt: true },
+      });
+      if (lastSuccess) {
+        const ageMs = Date.now() - lastSuccess.capturedAt.getTime();
+        if (ageMs < ARCHIVE_MIN_INTERVAL_DAYS * 86_400_000) {
+          progress(`Skipped — archived ${Math.floor(ageMs / 86_400_000)}d ago (< ${ARCHIVE_MIN_INTERVAL_DAYS}d minimum)`);
+          return { ok: true, archiveId: null, duplicate: true, error: null, notFound: false };
+        }
+      }
     }
     const existing = await prisma.pageArchive.count({
       where: urlRow
@@ -1001,6 +1028,82 @@ export async function removeOrphanArchiveFiles(): Promise<{ removed: number }> {
     removed++;
   }
   return { removed };
+}
+
+// Removes redundant snapshots so each URL keeps at most one snapshot per
+// ARCHIVE_MIN_INTERVAL_DAYS window. For every URL, snapshots are sorted oldest
+// first; the oldest is always kept, then each subsequent snapshot is kept only
+// if it is at least the minimum interval after the last kept one. Everything
+// in between is deleted (row + stored files). Used to reclaim disk from the
+// pre-throttle era when every crawl stored a fresh snapshot. Manual/admin
+// only — never runs automatically.
+export async function pruneRedundantArchives(opts: {
+  minIntervalDays?: number;
+  shouldStop?: () => boolean;
+  onProgress?: (line: string) => void;
+} = {}): Promise<{ urls: number; kept: number; deleted: number; freedBytes: number }> {
+  const minDays = opts.minIntervalDays ?? ARCHIVE_MIN_INTERVAL_DAYS;
+  const minMs = Math.max(1, minDays) * 86_400_000;
+  const progress = opts.onProgress;
+  const stop = () => opts.shouldStop?.() ?? false;
+
+  // Group all successful snapshots by URL identity. urlId is the canonical
+  // key; legacy rows without it fall back to the raw URL string.
+  const all = await prisma.pageArchive.findMany({
+    where: { status: "success", storedPath: { not: null } },
+    select: { id: true, urlId: true, url: true, capturedAt: true, storedPath: true, bytes: true },
+    orderBy: [{ urlId: "asc" }, { capturedAt: "asc" }],
+  });
+  const groups = new Map<string, typeof all>();
+  for (const row of all) {
+    const key = row.urlId ?? row.url;
+    const list = groups.get(key) ?? [];
+    list.push(row);
+    groups.set(key, list);
+  }
+
+  let kept = 0;
+  let deleted = 0;
+  let freedBytes = 0;
+  for (const [key, rows] of groups) {
+    if (stop()) break;
+    if (rows.length <= 1) {
+      kept += rows.length;
+      continue;
+    }
+    let lastKeptAt = rows[0].capturedAt.getTime();
+    kept++;
+    const toDelete: typeof rows = [];
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.capturedAt.getTime() - lastKeptAt >= minMs) {
+        lastKeptAt = row.capturedAt.getTime();
+        kept++;
+      } else {
+        toDelete.push(row);
+      }
+    }
+    for (const row of toDelete) {
+      if (stop()) break;
+      if (row.storedPath && isSafeArchiveRelPath(row.storedPath)) {
+        const dir = path.dirname(path.join(dataDir(), row.storedPath));
+        if (dir.startsWith(archivesRoot() + path.sep)) {
+          try {
+            freedBytes += statSync(path.join(dataDir(), row.storedPath)).size;
+            rmSync(dir, { recursive: true, force: true });
+          } catch {
+            // file already gone — still delete the row
+          }
+        }
+      }
+      await prisma.pageArchive.delete({ where: { id: row.id } }).catch(() => null);
+      deleted++;
+    }
+    if (deleted > 0 && deleted % 50 < toDelete.length) {
+      progress?.(`Pruned ${deleted} redundant snapshots so far…`);
+    }
+  }
+  return { urls: groups.size, kept, deleted, freedBytes };
 }
 
 export function archiveStorageBytes(): number {

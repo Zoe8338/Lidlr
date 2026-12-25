@@ -45,6 +45,7 @@ import {
   adminArchiveProduct,
   adminCleanArchiveOrphans,
   adminDeleteArchive,
+  adminPruneRedundantArchives,
   adminRecrawlStale,
   adminRetryArchive,
   adminRetryArchiveFailures,
@@ -1937,6 +1938,14 @@ async function Archives() {
         </form>
         <form action={adminCleanArchiveOrphans} className="card" style={{ padding: "12px 16px", display: "flex", alignItems: "center" }}>
           <button className="button ghost" type="submit">Clean orphaned archive files</button>
+        </form>
+        <form action={adminPruneRedundantArchives} className="card" style={{ padding: "12px 16px", flex: "1 1 320px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <input className="input" type="number" name="days" min="1" max="3650" defaultValue={15} style={{ width: 80 }} title="Minimum days between kept snapshots per URL" />
+          <span className="meta">day interval — deletes snapshots in between</span>
+          <button className="button ghost" type="submit">Prune redundant snapshots</button>
+          <label className="check" style={{ flexBasis: "100%" }}>
+            <input type="checkbox" name="confirm" /> Confirm: permanently deletes redundant archived snapshots and their files
+          </label>
         </form>
       </div>
 
