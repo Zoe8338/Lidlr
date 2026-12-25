@@ -66,7 +66,9 @@ export async function archiveImage(url: string): Promise<string | null> {
     mkdirSync(imagesDir(), { recursive: true });
     writeFileSync(file, buf);
     return name;
-  } catch {
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.warn(`[images] archive failed for ${url}: ${msg}`);
     return null;
   }
 }
@@ -137,7 +139,7 @@ export async function fetchImages(
       const f = await archiveImage(u);
       if (f) files.push(f);
       else errors++;
-      await sleep(150);
+      await sleep(500);
     }
     // Only mark as stored when files were actually archived. On failure leave
     // storedImages untouched ("" or null) so the next run retries.
