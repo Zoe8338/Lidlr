@@ -109,12 +109,20 @@ export function productImageSrcs(p: {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // Backfill pass: archive images for every product that has none stored yet.
+// Products whose previous attempt failed (storedImages = "") are retried too,
+// but only when they have at least one catalogue image URL — products with no
+// images at all are skipped so they aren't retried forever.
 export async function fetchImages(
   opts: { maxPerRun?: number; countries?: string[]; shouldStop?: () => boolean; onProgress?: (line: string) => void } = {},
 ): Promise<{ products: number; archived: number; errors: number }> {
   const cap = opts.maxPerRun ?? Number(process.env.IMAGE_FETCH_PER_RUN || 400);
   const products = await prisma.product.findMany({
-    where: { storedImages: null },
+    where: {
+      AND: [
+        { OR: [{ storedImages: null }, { storedImages: "" }] },
+        { OR: [{ imageUrl: { not: null } }, { images: { not: null } }] },
+      ],
+    },
     select: { erpNumber: true, imageUrl: true, images: true },
     orderBy: { lastSeen: "desc" },
     take: Number.isFinite(cap) ? cap : 400,
@@ -131,13 +139,19 @@ export async function fetchImages(
       else errors++;
       await sleep(150);
     }
-    const data = files.length ? JSON.stringify(files) : "";
-    try {
-      await prisma.product.update({ where: { erpNumber: p.erpNumber }, data: { storedImages: data } });
-    } catch {
-      errors++;
+    // Only mark as stored when files were actually archived. On failure leave
+    // storedImages untouched ("" or null) so the next run retries.
+    if (files.length) {
+      try {
+        await prisma.product.update({
+          where: { erpNumber: p.erpNumber },
+          data: { storedImages: JSON.stringify(files) },
+        });
+        archived++;
+      } catch {
+        errors++;
+      }
     }
-    if (files.length) archived++;
     opts.onProgress?.(`${archived}/${products.length} products got images archived`);
   }
   return { products: products.length, archived, errors };

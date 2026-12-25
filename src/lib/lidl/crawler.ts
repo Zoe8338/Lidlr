@@ -230,6 +230,9 @@ async function upsertItem(
       // admin-corrected brands survive crawler updates
       ...(brandId && existingProduct?.brandSource !== "admin" ? { brandId, brandSource: "crawler" } : {}),
       ...(item.ians?.length ? { ians: JSON.stringify(item.ians) } : {}),
+      // refresh catalogue image URLs on every crawl so changed/missing
+      // catalogue images are picked up by the image archival job
+      ...(item.imageUrl ? { imageUrl: item.imageUrl } : {}),
     },
     create: {
       erpNumber: item.erpNumber,
